@@ -95,9 +95,11 @@ class InferenceBodyLimit:
         # The documented number for the shared limit, whatever a test patches
         # the byte count to; a path's own limit is named from its bytes.
         path = scope.get("path")
-        if path in self.limits or any(
-            isinstance(path, str) and path.startswith(p) for p in self.prefix_limits
-        ) or (self.default_limit is not None and path not in self.paths):
+        if (
+            path in self.limits
+            or any(isinstance(path, str) and path.startswith(p) for p in self.prefix_limits)
+            or (self.default_limit is not None and path not in self.paths)
+        ):
             if limit >= 1024 * 1024 and limit % (1024 * 1024) == 0:
                 size = f"{limit // (1024 * 1024)} MiB"
             elif limit >= 1024 and limit % 1024 == 0:
@@ -109,11 +111,24 @@ class InferenceBodyLimit:
         message = f"body: exceeds the {size} request limit; resize or remove attachments."
         payload: dict[str, Any]
         if self.driver:
-            payload = {"detail": {"title": "Request too large", "status": 413, "detail": message}}
+            payload = {
+                "detail": {
+                    "title": "Request too large",
+                    "status": 413,
+                    "detail": message,
+                }
+            }
         elif scope["path"] == "/v1/messages":
-            payload = {"type": "error", "error": {"type": "request_too_large", "message": message}}
+            payload = {
+                "type": "error",
+                "error": {"type": "request_too_large", "message": message},
+            }
         else:
             payload = {
-                "error": {"type": "invalid_request_error", "param": "body", "message": message}
+                "error": {
+                    "type": "invalid_request_error",
+                    "param": "body",
+                    "message": message,
+                }
             }
         await JSONResponse(payload, status_code=413)(scope, receive, send)
