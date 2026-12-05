@@ -20,8 +20,8 @@
     for approved file operations. Signs people in with Eugene:
     the owner with the passphrase, a small business with an account for each person.
   homepage: https://github.com/eugene-plexus/workbench
-  source: https://github.com/eugene-plexus/workbench/archive/89d55e1624f29ebab7695e97230f9870ccdd3f0e.tar.gz
-  version: 89d55e1624f29ebab7695e97230f9870ccdd3f0e
+  source: https://github.com/eugene-plexus/workbench/archive/fe6e6db3b7c7b1025aba5e46c7d1336fb733e63b.tar.gz
+  version: fe6e6db3b7c7b1025aba5e46c7d1336fb733e63b
   package: eugene-plexus-workbench
   entry: eugene_plexus_workbench
   python: "3.12"
