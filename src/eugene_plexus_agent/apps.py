@@ -886,7 +886,9 @@ class AppInstaller:
         progress.message = f"installing {manifest.package}"
         requirements = [requirement]
         if manifest.id == "hindsight" and manifest.package == "hindsight-api-slim[embedded-db]":
-            requirements.append(app_launcher.PG0_REQUIREMENT)
+            # hindsight-api-slim 1.0.0 passes httpx.Timeout to AsyncOpenAI, which
+            # openai 3.x (httpx2) refuses with TypeError.
+            requirements.extend([app_launcher.PG0_REQUIREMENT, "openai<3"])
         code, out = await _run_tool(
             [str(uv), "pip", "install", "--python", str(python), *requirements], env=env
         )
