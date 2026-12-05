@@ -100,10 +100,18 @@ async def test_engines_route_does_not_block_the_event_loop(
     blocked loop shows up as 0.5 s and a threaded one as milliseconds.
     """
     entered = threading.Event()
+    release = threading.Event()
+    released_before_timeout = False
 
     def slow() -> HostAccelerator:
+        nonlocal released_before_timeout
         entered.set()
-        time.sleep(0.5)
+        # Hold the host probe open until `/healthz` answers (agent#42, agent#52):
+        # a blocking event loop cannot answer `/healthz` to set `release`, so
+        # `wait` times out and `released_before_timeout` is False; an off-loop
+        # probe lets `/healthz` finish while `/v1/engines` is still parked,
+        # without any fragile wall-clock budget.
+        released_before_timeout = release.wait(timeout=5.0)
         return _host()
 
     monkeypatch.setattr(runtimes_module, "detect_host", slow)
@@ -121,31 +129,27 @@ async def test_engines_route_does_not_block_the_event_loop(
         # **The token is not scaffolding.** `/v1/engines` is
         # operator-gated, and an unauthenticated version of this test
         # passes against the defect: a 401 is refused before `detect_host`
-        # is reached, so nothing blocks and the timing assertion is green
-        # about a request that never ran. The first version of this case
-        # did exactly that.
+        # is reached, so nothing blocks and the check passes on a request
+        # that never ran. The first version of this case did exactly that.
         init = await client.post("/v1/auth/initialize", json={"passphrase": "x" * 12})
         assert init.status_code == 200, init.text
         auth = {"Authorization": f"Bearer {init.json()['sessionToken']}"}
 
         started = time.perf_counter()
         engines = asyncio.create_task(client.get("/v1/engines", headers=auth))
-        # Wait for the host resolution to have begun, so this is not a
-        # race the fix wins by being first. A `threading.Event` polled
-        # from the loop, deliberately: the defect under test BLOCKS the
-        # loop, so an `asyncio.Event` set from inside the blocking call
-        # could not wake anything either -- and the poll's inability to
-        # resume is precisely what the measurement reads.
-        while not entered.is_set() and time.perf_counter() - started < 5:  # noqa: ASYNC110
-            await asyncio.sleep(0.01)
-        assert entered.is_set(), "/v1/engines never reached the host probe"
+        try:
+            while not entered.is_set() and time.perf_counter() - started < 5:  # noqa: ASYNC110
+                await asyncio.sleep(0.01)
+            assert entered.is_set(), "/v1/engines never reached the host probe"
 
-        health = await client.get("/healthz")
-        waited = time.perf_counter() - started
-        assert health.status_code == 200
-        assert waited < 0.25, f"/healthz answered {waited * 1000:.0f} ms after /v1/engines began"
+            health = await client.get("/healthz")
+            assert health.status_code == 200
+            assert not engines.done(), "/v1/engines blocked the event loop while /healthz waited"
+        finally:
+            release.set()
         answered = await engines
         assert answered.status_code == 200, answered.text
+        assert released_before_timeout, "detect_host timed out before /healthz could release it"
 
 
 def test_a_failed_release_check_is_not_repeated_immediately(
