@@ -193,12 +193,14 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     from .machine_trust import MachineTrust
 
     machine_trust = MachineTrust(settings.config_file.resolve().parent, identity)
-    # This machine under the address the others know it by: its own requests
-    # to it are not a crossing to another machine.
+    # This machine under the address the others know it by, plus its own
+    # bound local address (agent#61): its own requests to either are not a
+    # crossing to another machine.
     machine_trust.own_urls = lambda: (
         node_identity.effective_advertise_url(
             state.get_config("advertiseUrl"), identity.record.advertise_url
         ),
+        node_identity.local_agent_url(settings.bind_host, int(settings.bind_port)),
     )
     machine_trust.load()
     app.state.machine_trust = machine_trust
@@ -1256,6 +1258,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=_lifespan,
     )
     app.state.settings = settings
+    # TD-4: cap request bodies on non-proxy, non-OIDC routes at 16 MiB before
+    # JSON parsing; `/api/proxy/` keeps its own 32 MiB streaming cap and
+    # `/oidc/` forwards to control.
+    from .body_limit import InferenceBodyLimit
+
+    app.add_middleware(
+        InferenceBodyLimit,
+        driver=True,
+        default_limit=16 * 1024 * 1024,
+        exclude_prefixes=("/api/proxy/", "/oidc/"),
+    )
     # DNS rebinding: answer only to names this machine could really be
     # opened by, on every route -- UI, API and proxy alike. Added before
     # the witness below, so it sits INSIDE it: a phone that opened a

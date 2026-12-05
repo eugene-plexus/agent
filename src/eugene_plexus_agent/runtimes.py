@@ -30,6 +30,7 @@ from . import (
     exec_approvals,
     exec_trust,
     model_copies,
+    operations,
     ports,
 )
 from ._generated.models import (
@@ -557,17 +558,36 @@ class _RuntimePlanner:
             self._inherited_rules() if self._inherited_rules is not None else (),
         )
 
+    def _map_path(
+        self,
+        value: Any,
+        rules: list[PathRule],
+        settings: model_copies.CopySettings,
+    ) -> Any:
+        """Resolve a single path or list of paths from Library spelling to this
+        node's local spelling (or copy), using the same rules as `modelPath`."""
+        if isinstance(value, str) and value:
+            return resolve_local_path(value, rules, settings).path
+        if isinstance(value, list):
+            return [
+                resolve_local_path(item, rules, settings).path
+                if isinstance(item, str) and item
+                else item
+                for item in value
+            ]
+        return value
+
     def _launch_spec(self) -> RuntimeSpec:
         """The declaration as the engine should see it.
 
-        `modelPath` resolved through **this node's own copy when it has a
-        current one**, else the Library folder's mount for this host and
-        this node's `pathMappings` overrides -- read live, so a rule
-        added after the declaration applies at the next start with
-        nothing re-declared. Everything else is the declaration verbatim.
-        Logged whenever the engine is handed a path nobody typed,
-        because an argv naming an unfamiliar file makes a later bug
-        report unreadable.
+        `modelPath` and every declared path flag (`file_path`, `path_list`, and
+        `PATH_FLAG_KEYS`, agent#56) are resolved through **this node's own copy
+        when it has a current one**, else the Library folder's mount for this
+        host and this node's `pathMappings` overrides -- read live, so a rule
+        added after the declaration applies at the next start with nothing
+        re-declared. Everything else is the declaration verbatim. Logged
+        whenever the engine is handed a path nobody typed, because an argv
+        naming an unfamiliar file makes a later bug report unreadable.
 
         **The copy is never made here.** This runs synchronously while
         the supervisor builds argv, and a 25 GB transfer would stall it
@@ -586,15 +606,21 @@ class _RuntimePlanner:
                 resolved.source,
             )
             spec = spec.model_copy(update={"modelPath": resolved.path})
-        # A drafting companion (SD1) is opened by the same rule, so it is
-        # read from the node's copy beside the model when there is one.
-        draft = speculation.companion(spec.flags)
-        if draft is not None:
-            local = resolve_local_path(draft, rules, settings).path
-            if local != draft:
-                self._log.info("%s: drafting with %s as %s", spec.name, draft, local)
-                flags = {**(spec.flags or {}), speculation.DRAFT_MODEL_KEY: local}
-                spec = spec.model_copy(update={"flags": flags})
+        if spec.flags:
+            declared = {field.key: field for field in self._adapter.flag_schema().fields}
+            mapped_flags: dict[str, Any] | None = None
+            for key, value in spec.flags.items():
+                field = declared.get(key)
+                if field is None or operations.flag_class(spec.engine, field) != "path":
+                    continue
+                local = self._map_path(value, rules, settings)
+                if local != value:
+                    self._log.info("%s: opening flags.%s %s as %s", spec.name, key, value, local)
+                    if mapped_flags is None:
+                        mapped_flags = dict(spec.flags)
+                    mapped_flags[key] = local
+            if mapped_flags is not None:
+                spec = spec.model_copy(update={"flags": mapped_flags})
         return spec
 
     def _copy_settings(self) -> model_copies.CopySettings:

@@ -584,18 +584,30 @@ def _provenance(folder: Path, **body) -> Path:
 
 def test_a_library_model_launches_its_entry_under_its_own_name(prepared, tmp_path):
     _, server, config, _ = prepared
-    library = tmp_path / "library"
-    library.mkdir()
-    provenance = _provenance(library, entry=str(config))
     beside = _provenance(config.parent, entry=config.name)
-    for path in (provenance, beside):
+    nested_dir = config.parent / "nested"
+    nested_dir.mkdir()
+    nested_cfg = nested_dir / config.name
+    # Rewrite relative args so nested config points back to the same assets.
+    raw = json.loads(config.read_text(encoding="utf-8"))
+    raw["args"] = [
+        f"../{v}" if i % 2 == 1 and raw["args"][i - 1] in strata.PATH_ARGS else v
+        for i, v in enumerate(raw["args"])
+    ]
+    raw["tokenizer"] = f"../{raw['tokenizer']}"
+    nested_cfg.write_text(json.dumps(raw), encoding="utf-8")
+    nested = config.parent / "qwen-flash-nested.eugene-prepared.json"
+    nested.write_text(
+        json.dumps({"engine": "strata", "entry": f"nested/{config.name}"}), encoding="utf-8"
+    )
+    for path, expected_name in ((beside, "qwen-flash"), (nested, "qwen-flash-nested")):
         spec = RuntimeSpec(name="q", engine="strata", modelPath=str(path))
         argv = strata.StrataAdapter().build_argv(
             spec, DiscoveredBinary(server, Origin.configured), 1
         )
         saved = json.loads(Path(argv[argv.index("--config") + 1]).read_text())
         # The Library's name for it, not the provenance file's.
-        assert saved["model_name"] == "qwen-flash"
+        assert saved["model_name"] == expected_name
         assert Path(saved["args"][1]) == config.parent / "pack"
 
 
@@ -625,6 +637,50 @@ def test_a_runtime_declared_on_a_bare_configuration_is_refused_with_the_reason(p
     with pytest.raises(SpawnPlanError, match=r"runs prepared models from the Library") as refused:
         strata.StrataAdapter().prepare_config(spec, DiscoveredBinary(server, Origin.configured))
     assert ".eugene-prepared.json" in str(refused.value)
+
+
+def test_provenance_entry_escaping_library_folder_is_refused(prepared, tmp_path):
+    """agent#58: provenance entries must resolve inside the provenance file's
+    Library folder; relative `..`, absolute paths, and symlink escapes are all
+    refused, naming both the provenance file and the entry."""
+    _, _, config, _ = prepared
+    folder = tmp_path / "library"
+    folder.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_cfg = outside / "evil.json"
+    outside_cfg.write_text(config.read_text(encoding="utf-8"), encoding="utf-8")
+
+    # 1. Relative traversal (`..`)
+    rel_entry = "../outside/evil.json"
+    rel_prov = _provenance(folder, entry=rel_entry)
+    with pytest.raises(SpawnPlanError) as exc_rel:
+        strata.prepared_entry(rel_prov)
+    assert rel_prov.name in str(exc_rel.value) and rel_entry in str(exc_rel.value)
+
+    # 2. Absolute path (even to an existing config)
+    abs_entry = str(outside_cfg)
+    abs_prov = _provenance(folder, entry=abs_entry)
+    with pytest.raises(SpawnPlanError) as exc_abs:
+        strata.prepared_entry(abs_prov)
+    assert abs_prov.name in str(exc_abs.value) and abs_entry in str(exc_abs.value)
+
+    # 3. Symlink / junction escape inside the folder
+    link = folder / "escape"
+    try:
+        os.symlink(outside, link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        if os.name == "nt":
+            import _winapi
+
+            _winapi.CreateJunction(str(outside), str(link))
+        else:
+            pytest.skip("symlinks unavailable in this environment")
+    link_entry = "escape/evil.json"
+    link_prov = _provenance(folder, entry=link_entry)
+    with pytest.raises(SpawnPlanError) as exc_link:
+        strata.prepared_entry(link_prov)
+    assert link_prov.name in str(exc_link.value) and link_entry in str(exc_link.value)
 
 
 def test_strata_declares_the_prepared_models_it_loads():

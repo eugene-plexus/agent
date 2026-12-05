@@ -161,3 +161,86 @@ def test_the_cap_sits_above_the_gateways_own() -> None:
     """32 MiB, so an image-heavy chat request reaches the gateway's 16 MiB
     check and is refused there, in the gateway's words, if at all."""
     assert proxy_routes.MAX_PROXY_BODY_BYTES == 32 * 1024 * 1024
+
+
+async def test_non_proxy_routes_enforce_app_body_limit_while_proxy_is_unaffected(
+    app: FastAPI, client: TestClient
+) -> None:
+    """TD-4: InferenceBodyLimit caps non-proxy routes at 16 MiB (413) while
+    leaving `/api/proxy/` to its own 32 MiB streaming cap."""
+    over_16_mib = str(17 * 1024 * 1024).encode()
+
+    def _one_shot_receive() -> Any:
+        sent_body = False
+
+        async def receive() -> dict[str, Any]:
+            nonlocal sent_body
+            if not sent_body:
+                sent_body = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+            return {"type": "http.disconnect"}
+
+        return receive
+
+    messages: list[dict[str, Any]] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        messages.append(message)
+
+    # Non-proxy route with declared Content-Length > 16 MiB -> 413 before parsing.
+    await app(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/auth/login",
+            "raw_path": b"/v1/auth/login",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [
+                (b"host", b"127.0.0.1:8079"),
+                (b"content-length", over_16_mib),
+            ],
+            "client": ("127.0.0.1", 50000),
+            "server": ("127.0.0.1", 8079),
+        },
+        _one_shot_receive(),
+        send,
+    )
+    assert messages[0]["status"] == 413
+
+    # Proxy route with 17 MiB Content-Length (above 16 MiB, below proxy's 32 MiB cap)
+    # is NOT refused by InferenceBodyLimit.
+    recorder: list[httpx.Request] = []
+    app.state.ui_proxy_client = httpx.AsyncClient(transport=record_transport(recorder))
+    declare(app, "gateway", "gateway", "http://gw.invalid:8080/")
+    proxy_messages: list[dict[str, Any]] = []
+
+    async def proxy_send(message: dict[str, Any]) -> None:
+        proxy_messages.append(message)
+
+    await app(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/api/proxy/gateway/v1/chat/completions",
+            "raw_path": b"/api/proxy/gateway/v1/chat/completions",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [
+                (b"host", b"127.0.0.1:8079"),
+                (b"content-length", over_16_mib),
+            ],
+            "client": ("127.0.0.1", 50000),
+            "server": ("127.0.0.1", 8079),
+        },
+        _one_shot_receive(),
+        proxy_send,
+    )
+    assert proxy_messages[0]["status"] == 200
+    assert len(recorder) == 1

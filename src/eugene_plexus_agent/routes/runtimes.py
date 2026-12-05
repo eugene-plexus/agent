@@ -102,6 +102,7 @@ from ..operations import (
     MODELS,
     note_target,
     operation,
+    preserve_scrubbed_owner_fields,
     refuse_owner_fields,
     scrub_for_operations,
 )
@@ -1141,7 +1142,7 @@ async def declare_runtime(
         # declaration that 409'd or 400'd above never promised anything,
         # so there is no failure path here that needs a release.
         _reserve(request, spec, admission, engine_places=places)
-    return _compose(spec, supervisor)
+    return scrub_for_operations(request, _compose(spec, supervisor))
 
 
 @router.get(
@@ -1170,11 +1171,12 @@ async def update_runtime(request: Request, name: str, body: RuntimeSpec) -> Runt
     state: AgentState = request.app.state.agent_state
     supervisor = _supervisor(request)
     components = _component_supervisor(request)
-    # Row 39 review B1, as on create; a value the declaration had is kept.
+    # Row 39 review B1, agent#57: preserve scrubbed owner env/extraArgs when
+    # omitted or empty on an operations PATCH, then enforce owner checks.
+    previous = state.get_runtime_spec(name)
+    body = preserve_scrubbed_owner_fields(request, body, previous)
     await refresh_library_folders(request)
-    refuse_owner_fields(
-        request, body, state.get_runtime_spec(name), folders=folder_cache_for(request)
-    )
+    refuse_owner_fields(request, body, previous, folders=folder_cache_for(request))
 
     if (reason := validate_spec(body, state.get_config)) is not None:
         raise _problem(
@@ -1255,7 +1257,7 @@ async def update_runtime(request: Request, name: str, body: RuntimeSpec) -> Runt
         # them back when nothing that shapes them changed.
         await supervisor.remove_and_stop(name, keep_conversations=True)
         supervisor.add_and_start(updated)
-    return _compose(updated, supervisor)
+    return scrub_for_operations(request, _compose(updated, supervisor))
 
 
 @router.delete("/v1/runtimes/{name}", status_code=204, tags=["runtimes"], dependencies=_models_auth)
@@ -1482,7 +1484,7 @@ async def set_runtime_auto_start(request: Request, name: str, body: RuntimeAutoS
     updated = state.set_runtime_auto_start(name, body.autoStart)
     if updated is None:
         raise _not_found(name)
-    return _compose(updated, _supervisor(request))
+    return scrub_for_operations(request, _compose(updated, _supervisor(request)))
 
 
 @router.post(

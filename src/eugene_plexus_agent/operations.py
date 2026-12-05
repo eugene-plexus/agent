@@ -453,9 +453,17 @@ def refuse_owner_fields(
         elif kind != "operations":
             # Declared, but nobody has classified it for this engine yet.
             raise refuse(f"flags.{key}", "this engine setting")
-    # A kept owner flag was the owner's choice for this model, these files
-    # and this way of running; another model, tokenizer or draft, or a move
-    # out of a container, needs the owner again.
+    for key, old_value in before.items():
+        if old_value in (None, "") or flags.get(key) == old_value:
+            continue
+        found = declared.get(key)
+        kind = flag_class(engine, found) if found is not None else None
+        if kind == "path" or PATH_FLAG.search(key):
+            model_moved = True
+    # A kept owner flag (or kept non-empty env / extraArgs, agent#57) was the
+    # owner's choice for this model, these files and this way of running;
+    # another model, tokenizer or draft, or a move out of a container, needs
+    # the owner again.
     left = next(
         (
             key
@@ -475,6 +483,18 @@ def refuse_owner_fields(
                 status.HTTP_403_FORBIDDEN,
                 "Owner only",
                 f"Only the owner can set {trusted} (flags.{key}) outside the container "
+                f"(flags.{left}). Keep the container, or ask the owner.",
+            )
+        for field in ("env", "extraArgs"):
+            if not getattr(spec, field, None):
+                continue
+            what = OWNER_SPEC_FIELDS[field]
+            if model_moved:
+                raise refuse(field, what)
+            raise _problem(
+                status.HTTP_403_FORBIDDEN,
+                "Owner only",
+                f"Only the owner can set {what} ({field}) outside the container "
                 f"(flags.{left}). Keep the container, or ask the owner.",
             )
 
@@ -519,12 +539,32 @@ def inside_library_folder(folders: Any, path: str) -> bool:
         return False
 
 
-def scrub_for_operations[M: BaseModel](request: Request, runtime: M) -> M:
-    """Review S6: a runtime read with an operations token carries no
-    environment values and no extra arguments; either can hold a key."""
+def preserve_scrubbed_owner_fields[M: BaseModel](request: Any, spec: M, previous: Any) -> M:
+    """agent#57: `scrub_for_operations` hides `env` and `extraArgs` on reads,
+    so an operations PATCH omits them or sends empty values. Keep the stored
+    owner values instead of dropping them; `refuse_owner_fields` then refuses
+    keeping them across a model, path-flag, engine, or container change."""
+    if operations_claims(request) is None or previous is None:
+        return spec
+    updates: dict[str, Any] = {}
+    prev_env = getattr(previous, "env", None)
+    if prev_env and getattr(spec, "env", None) in (None, {}):
+        updates["env"] = dict(prev_env)
+    prev_extra = getattr(previous, "extraArgs", None)
+    if prev_extra and getattr(spec, "extraArgs", None) in (None, []):
+        updates["extraArgs"] = list(prev_extra)
+    return spec.model_copy(update=updates) if updates else spec
+
+
+def scrub_for_operations[M: BaseModel](request: Any, runtime: M) -> M:
+    """Review S6, agent#57: a runtime read with an operations token carries no
+    environment values, no extra arguments, and no launch argv; any of them can
+    hold a key or owner extraArgs."""
     if operations_claims(request) is None:
         return runtime
-    return runtime.model_copy(update={"env": None, "extraArgs": None})
+    fields = type(runtime).model_fields
+    updates = {key: None for key in ("env", "extraArgs", "argv") if key in fields}
+    return runtime.model_copy(update=updates)
 
 
 # --------------------------------------------------------------------------- #

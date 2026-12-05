@@ -971,3 +971,75 @@ def test_version_probe_reports_the_build_number_in_both_formats(
     binary = tmp_path / "llama-server"
     binary.write_bytes(b"x")
     assert LlamaCppAdapter().probe_version(binary) == expected
+
+
+@pytest.mark.parametrize(
+    "member",
+    [
+        "C:escaped.txt",
+        "C:/escaped.txt",
+        "sub/foo:bar.txt",
+        "..\\escaped.txt",
+        "dir\\nested.txt",
+        "good.txt\x00.exe",
+    ],
+    ids=[
+        "drive-relative",
+        "drive-absolute",
+        "colon-in-part",
+        "backslash-traversal",
+        "backslash-path",
+        "null-byte",
+    ],
+)
+def test_zip_extraction_refuses_unsafe_windows_paths_backslashes_and_nulls(
+    tmp_path: Path, member: str
+) -> None:
+    from eugene_plexus_agent.engines.acquisition import AcquisitionError, _extract, _guard_members
+
+    dest = tmp_path / "out"
+    dest.mkdir()
+    # Guard rejects raw member names directly (including backslashes and NULs
+    # that Python's ZipInfo.__init__ normalizes on read on Windows).
+    with pytest.raises(AcquisitionError, match="unsafe path"):
+        _guard_members(tmp_path / "bad.zip", [member], dest)
+
+    # End-to-end `_extract` for every member that survives ZipInfo.__init__ on
+    # this OS (on Windows, ZipInfo.__init__ rewrites `\` to `/` and truncates
+    # at `\x00` before `infolist()` returns it).
+    if zipfile.ZipInfo(member).filename == member or ".." in member:
+        archive = tmp_path / "bad.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            info = zipfile.ZipInfo("placeholder")
+            info.filename = member
+            zf.writestr(info, b"payload")
+        with pytest.raises(AcquisitionError, match="unsafe path"):
+            _extract(archive, dest)
+        assert list(dest.iterdir()) == []
+
+
+def test_zip_extraction_enforces_entry_count_and_uncompressed_size_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from eugene_plexus_agent.engines import acquisition as acq
+
+    # Entry count cap
+    monkeypatch.setattr(acq, "MAX_ARCHIVE_ENTRIES", 3, raising=False)
+    many = tmp_path / "many.zip"
+    many.write_bytes(_zip_bytes({f"f{i}.txt": b"x" for i in range(4)}))
+    dest1 = tmp_path / "out1"
+    dest1.mkdir()
+    with pytest.raises(acq.AcquisitionError, match="entries"):
+        acq._extract(many, dest1)
+    assert list(dest1.iterdir()) == []
+
+    # Uncompressed size cap
+    monkeypatch.setattr(acq, "MAX_ARCHIVE_ENTRIES", 100, raising=False)
+    monkeypatch.setattr(acq, "MAX_ARCHIVE_BYTES", 1024, raising=False)
+    big = tmp_path / "big.zip"
+    big.write_bytes(_zip_bytes({"a.bin": b"x" * 600, "b.bin": b"y" * 600}))
+    dest2 = tmp_path / "out2"
+    dest2.mkdir()
+    with pytest.raises(acq.AcquisitionError, match="bytes"):
+        acq._extract(big, dest2)
+    assert list(dest2.iterdir()) == []

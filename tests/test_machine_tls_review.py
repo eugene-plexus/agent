@@ -231,3 +231,60 @@ def test_a_record_the_root_holds_otherwise_is_announced_again() -> None:
     assert not differs(fields, ("https://10.0.0.6:8083", ("M" * 43,)))
     assert differs(fields, (None, ())), "the root cleared the key"
     assert differs(fields, ("https://10.0.0.6:8083", ("X" * 43,)))
+
+
+async def test_egress_clients_refuse_eugene_token_in_plain_http_to_dotted_host() -> None:
+    """specs#137: dotted hostnames route through egress clients, which must
+    still refuse sending an Eugene token in plain HTTP when a table exists."""
+    _http.set_machine_table(_http.parse_machine_table({"routes": {}, "required": False}))
+    headers = {"Authorization": f"Bearer {_jwt_with_typ('ep-service+jwt')}"}
+    dotted = "http://peer.example.com:8079/v1/node"
+
+    async with _http.egress_client(timeout=2) as client:
+        with pytest.raises(_http.MachineRefused):
+            await client.get(dotted, headers=headers)
+
+    async with _http.client_for(dotted, timeout=2) as client:
+        with pytest.raises(_http.MachineRefused):
+            await client.get(dotted, headers=headers)
+
+    with _http.sync_client_for(dotted, timeout=2) as client, pytest.raises(_http.MachineRefused):
+        client.get(dotted, headers=headers)
+
+
+def test_lan_bound_agent_without_advertise_url_includes_local_agent_url_in_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """agent#61: a LAN-bound agent with no advertiseUrl must still list its
+    own `local_agent_url` in `local` so spawned components calling AGENT_URL
+    with a token succeed while unknown LAN hosts stay refused."""
+    from fastapi.testclient import TestClient
+
+    from eugene_plexus_agent.app import create_app
+    from eugene_plexus_agent.settings import Settings
+
+    monkeypatch.setenv("EUGENE_PLEXUS_AGENT_BIND_HOST", "192.168.1.5")
+    settings = Settings(
+        config_file=tmp_path / "agent.yaml",
+        bind_host="192.168.1.5",
+        bind_port=8079,
+        ui_dir=tmp_path / "no-ui",
+    )
+    app = create_app(settings)
+    with TestClient(app):
+        table = _http.machine_table()
+        assert "http://192.168.1.5:8079" in table.local
+        token = _jwt_with_typ("ep-service+jwt")
+        own_req = httpx.Request(
+            "GET",
+            "http://192.168.1.5:8079/v1/components",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert _http._route(own_req, table) is table
+        other_req = httpx.Request(
+            "GET",
+            "http://192.168.1.6:8079/v1/components",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        with pytest.raises(_http.MachineRefused):
+            _http._route(other_req, table)

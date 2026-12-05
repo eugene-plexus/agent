@@ -15,6 +15,7 @@ import hashlib
 import itertools
 import json
 import os
+import re
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import httpx
@@ -149,10 +150,24 @@ def prepared_entry(path: Path) -> Path:
             "only the engine it was prepared for can load it"
         )
     entry = provenance.entry
-    if PurePosixPath(entry).is_absolute() or PureWindowsPath(entry).is_absolute():
-        # A path on this node, used as written.
-        return Path(entry)
-    return path.parent / entry
+    if (
+        PurePosixPath(entry).is_absolute()
+        or PureWindowsPath(entry).is_absolute()
+        or bool(PureWindowsPath(entry).drive)
+        or ".." in re.split(r"[\\/]", entry)
+    ):
+        raise SpawnPlanError(
+            f"{where}: provenance entry {entry} escapes {path.parent}; "
+            "a prepared model entry must stay inside its Library folder"
+        )
+    root = path.parent.resolve()
+    candidate = (root / entry).resolve()
+    if not candidate.is_relative_to(root):
+        raise SpawnPlanError(
+            f"{where}: provenance entry {entry} resolves outside {path.parent}; "
+            "a prepared model entry must stay inside its Library folder"
+        )
+    return candidate
 
 
 def choice_of_runtime(path: Path) -> SetupChoice | None:

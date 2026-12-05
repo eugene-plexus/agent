@@ -387,7 +387,8 @@ async def test_no_token_goes_in_plain_to_a_machine_the_table_does_not_name_yet()
         transport._plain = httpx.MockTransport(plain)  # type: ignore[assignment]
         with pytest.raises(_http.MachineRefused) as caught:
             await client.get("http://10.9.9.7:8079/api/proxy/library/v1/folders", headers=headers)
-        assert "does not know yet whether 10.9.9.7 takes TLS" in str(caught.value)
+        assert "10.9.9.7" in str(caught.value)
+        assert "not in this install's machine list" in str(caught.value)
         await client.get("http://10.9.9.8:8079/v1/node", headers=headers)
         await client.get("http://10.9.9.2:8079/v1/node", headers=headers)
         await client.get("http://10.9.9.7:8079/healthz")

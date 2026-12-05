@@ -661,3 +661,241 @@ def test_models_keeps_the_owners_trust_and_cannot_move_it_to_another_model(
     refused = client.patch("/v1/runtimes/q", json=moved, headers=dana)
     assert refused.status_code == 403, refused.text
     assert "(flags.trustRemoteCode)" in refused.json()["detail"]["detail"]
+
+
+def test_auto_start_and_reads_scrub_owner_fields_and_argv_for_operations(
+    app: FastAPI, client: TestClient, root: FakeRoot, tmp_path: Path
+) -> None:
+    """agent#57: `PUT /v1/runtimes/{name}/auto-start` and every runtime read
+    scrub `env`, `extraArgs`, and `argv` for operations tokens so secrets
+    never leak through `argv` or the auto-start response."""
+    owner = _bearer(_owner(client, root))
+    assert (
+        client.patch(
+            "/v1/config",
+            json={"allowUnrestrictedEngineLaunch": True},
+            headers=owner,
+        ).status_code
+        == 200
+    )
+    spec = _spec(
+        tmp_path,
+        env={"HF_TOKEN": "hf-secret"},
+        extraArgs=["--api-key", "super-secret-arg"],
+    )
+    assert client.post("/v1/runtimes", json=spec, headers=owner).status_code == 201
+    # Simulate a running process whose last_argv carries extraArgs/secrets.
+    sp = app.state.runtime_supervisor._processes.get("q")
+    if sp is not None:
+        sp.last_argv = ["llama-server", "--api-key", "super-secret-arg"]
+
+    dana = _bearer(_operations_token(root, MODELS))
+    for answer in (
+        client.get("/v1/runtimes", headers=dana).json()["runtimes"][0],
+        client.get("/v1/runtimes/q", headers=dana).json(),
+        client.put("/v1/runtimes/q/auto-start", json={"autoStart": False}, headers=dana).json(),
+    ):
+        assert answer.get("env") is None
+        assert answer.get("extraArgs") is None
+        assert answer.get("argv") is None
+        assert "hf-secret" not in str(answer)
+        assert "super-secret-arg" not in str(answer)
+
+    owner_view = client.get("/v1/runtimes/q", headers=owner).json()
+    assert owner_view["env"] == {"HF_TOKEN": "hf-secret"}
+    assert owner_view["extraArgs"] == ["--api-key", "super-secret-arg"]
+    if sp is not None:
+        assert owner_view["argv"] == ["llama-server", "--api-key", "super-secret-arg"]
+
+
+@pytest.mark.parametrize(
+    "scrubbed_fields",
+    [
+        {},
+        {"env": None, "extraArgs": None},
+        {"env": {}, "extraArgs": []},
+    ],
+    ids=["omitted", "explicit-none", "empty-values"],
+)
+def test_operations_patch_preserves_scrubbed_env_and_extra_args(
+    app: FastAPI,
+    client: TestClient,
+    root: FakeRoot,
+    tmp_path: Path,
+    scrubbed_fields: dict[str, Any],
+) -> None:
+    """agent#57: because reads scrub `env` and `extraArgs`, an operations
+    PATCH that omits them or sends empty values preserves the stored owner
+    values instead of silently dropping them, and scrubs the PATCH response."""
+    _library_at(app, tmp_path / "lib")
+    owner = _bearer(_owner(client, root))
+    assert (
+        client.patch(
+            "/v1/config",
+            json={"allowUnrestrictedEngineLaunch": True},
+            headers=owner,
+        ).status_code
+        == 200
+    )
+    dana = _bearer(_operations_token(root, MODELS))
+    base = _spec(tmp_path, host="127.0.0.1", flags={"contextSize": 4096})
+    owned = {
+        **base,
+        "env": {"HF_TOKEN": "hf-secret"},
+        "extraArgs": ["--api-key", "arg-secret"],
+    }
+    assert client.post("/v1/runtimes", json=owned, headers=owner).status_code == 201
+
+    patch_body = {**base, "flags": {"contextSize": 8192}, **scrubbed_fields}
+    patched = client.patch("/v1/runtimes/q", json=patch_body, headers=dana)
+    assert patched.status_code == 200, patched.text
+    assert "hf-secret" not in patched.text
+    assert "arg-secret" not in patched.text
+    assert patched.json().get("env") is None
+    assert patched.json().get("extraArgs") is None
+
+    stored = client.get("/v1/runtimes/q", headers=owner).json()
+    assert stored["env"] == {"HF_TOKEN": "hf-secret"}
+    assert stored["extraArgs"] == ["--api-key", "arg-secret"]
+    assert stored["flags"]["contextSize"] == 8192
+
+
+@pytest.mark.parametrize(
+    ("owner_field", "owner_value"),
+    [
+        ("env", {"HF_TOKEN": "hf-secret"}),
+        ("extraArgs", ["--api-key", "arg-secret"]),
+    ],
+    ids=["env", "extraArgs"],
+)
+@pytest.mark.parametrize(
+    "change_kind",
+    ["model", "path_flag", "engine", "leave_container"],
+)
+def test_operations_patch_refuses_kept_env_or_extra_args_on_sensitive_changes(
+    app: FastAPI,
+    client: TestClient,
+    root: FakeRoot,
+    tmp_path: Path,
+    owner_field: str,
+    owner_value: Any,
+    change_kind: str,
+) -> None:
+    """agent#57: whenever a kept owner flag would be refused (changed model,
+    path flag, engine, or moving vLLM out of container), a kept non-empty
+    `env` or `extraArgs` must also be refused even when omitted on PATCH."""
+    _library_at(app, tmp_path / "lib")
+    first = tmp_path / "lib" / "Qwen3-8B"
+    second = tmp_path / "lib" / "Qwen3-0.6B"
+    tok = tmp_path / "lib" / "tok"
+    first.mkdir(parents=True)
+    second.mkdir()
+    tok.mkdir()
+
+    owner = _bearer(_owner(client, root))
+    assert (
+        client.patch(
+            "/v1/config",
+            json={"allowUnrestrictedEngineLaunch": True},
+            headers=owner,
+        ).status_code
+        == 200
+    )
+    dana = _bearer(_operations_token(root, MODELS))
+    base: dict[str, Any] = {
+        "name": "q",
+        "engine": "vllm",
+        "modelPath": str(first),
+        "autoStart": False,
+        "flags": {"source": "container"},
+    }
+    owned = {**base, owner_field: owner_value}
+    assert client.post("/v1/runtimes", json=owned, headers=owner).status_code == 201
+
+    if change_kind == "model":
+        mutated = {**base, "modelPath": str(second)}
+    elif change_kind == "path_flag":
+        mutated = {**base, "flags": {"source": "container", "tokenizer": str(tok)}}
+    elif change_kind == "engine":
+        mutated = {**base, "engine": "mlx", "flags": {}}
+    else:
+        assert change_kind == "leave_container"
+        mutated = {**base, "flags": {"source": "binary"}}
+
+    # Even with `env`/`extraArgs` omitted (as a scrubbed operations UI sends),
+    # keeping the owner's secret/args across the change is refused.
+    refused = client.patch("/v1/runtimes/q", json=mutated, headers=dana)
+    assert refused.status_code == 403, refused.text
+    assert f"({owner_field})" in refused.json()["detail"]["detail"]
+
+
+def test_operations_linux_library_with_windows_mount_maps_path_flags_and_refuses_outside(
+    app: FastAPI, client: TestClient, root: FakeRoot, tmp_path: Path
+) -> None:
+    """agent#56: a Linux-spelled Library folder with a Windows mount lets an
+    operations token declare a path flag in Library spelling, launches with
+    the mapped local path, and refuses an unmapped outside path."""
+    import logging
+
+    from eugene_plexus_agent._generated.models import RuntimeSpec
+    from eugene_plexus_agent.engines.llama_cpp import LlamaCppAdapter
+    from eugene_plexus_agent.library_folders import FolderRecord
+    from eugene_plexus_agent.runtimes import _RuntimePlanner
+
+    mount = tmp_path / "win-mount"
+    mount.mkdir()
+    (mount / "model.gguf").write_bytes(b"gguf")
+    (mount / "mmproj.gguf").write_bytes(b"mmproj")
+
+    # On Windows, `str(mount)` is Windows-shaped (`C:\...`); on Linux, mount
+    # a POSIX folder directly if `os.name != "nt"`, while always verifying
+    # the Windows-shaped mount mapping via `_RuntimePlanner`.
+    win_mount_str = str(mount) if os.name == "nt" else "Z:\\models"
+    app.state.library_folders.update(
+        [FolderRecord(path="/models", mounts=(win_mount_str,))],
+        library_url="http://library.test",
+    )
+    if os.name == "nt":
+        dana = _bearer(_operations_token(root, MODELS))
+        good_spec = {
+            "name": "q",
+            "engine": "llama_cpp",
+            "modelPath": "/models/model.gguf",
+            "autoStart": False,
+            "flags": {"projectorPath": "/models/mmproj.gguf"},
+        }
+        made = client.post("/v1/runtimes", json=good_spec, headers=dana)
+        assert made.status_code == 201, made.text
+
+        outside_spec = {
+            **good_spec,
+            "name": "bad",
+            "flags": {"projectorPath": "/elsewhere/mmproj.gguf"},
+        }
+        refused = client.post("/v1/runtimes", json=outside_spec, headers=dana)
+        assert refused.status_code == 403, refused.text
+        assert "(flags.projectorPath)" in refused.json()["detail"]["detail"]
+
+    exe = tmp_path / "llama-server.exe"
+    exe.write_bytes(b"exe")
+    spec = RuntimeSpec.model_validate(
+        {
+            "name": "q",
+            "engine": "llama_cpp",
+            "modelPath": "/models/model.gguf",
+            "port": 8095,
+            "binary": str(exe),
+            "flags": {"projectorPath": "/models/mmproj.gguf"},
+        }
+    )
+    planner = _RuntimePlanner(
+        spec,
+        LlamaCppAdapter(),
+        logging.getLogger("test"),
+        get_config={"engineBinaryRoots": [str(tmp_path)]}.get,
+        inherited_rules=app.state.library_folders.inherited_rules,
+    )
+    plan = planner.plan()
+    expected_mmproj = f"{win_mount_str}\\mmproj.gguf" if os.name == "nt" else "/models/mmproj.gguf"
+    assert "--mmproj" in plan.argv
+    assert plan.argv[plan.argv.index("--mmproj") + 1] == expected_mmproj

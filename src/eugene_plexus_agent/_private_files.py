@@ -1,60 +1,86 @@
-"""Writing a file that holds a secret: owner-only from its first byte, and atomic.
+"""Files only this account can read, written so a crash leaves the old one.
 
-These files this agent writes carry something another local user must
-not read: `agent.yaml` (the passphrase's Argon2id hash, the master-key
-salt and every sealed share password), the copy of an `agent.yaml` that
-would not load (the same, verbatim), `node.yaml` (THE INSTALL'S signing
-key, in the clear on purpose -- see `node_identity`), and each companion
-driver's config (an `apiKey` an operator saved through the driver's own
-Config page rides along every time the agent rewrites the file). The
-sign-outs file, `revoked_sessions.json`, holds only hashes, and is
-written the same way so that nobody else on the host can edit a
-sign-out out of it. Until 2026-09-22 only `client_keys.json` was
-created private. The rest took
-the process umask -- 0644 on every stock Linux and macOS -- and
-`node.yaml` was chmodded to 0600 *after* its bytes were already on
-disk, which is a window, not a guarantee.
+**This driver's config file holds its backend's API key.** Sealed under
+the master key when the agent has handed one over, and in plaintext
+when it has not -- a standalone driver, or the window before the
+operator unlocks (see `ConfigStore._write_locked`). Until 2026-09-22 the
+file was written with `open("w")`, so it landed at the process umask:
+`0644` on a stock Linux, and a cloud provider's key readable by every
+account on the host.
 
-**The mode is given to `os.open` at creation, not applied afterwards.**
-`O_CREAT | O_EXCL` with 0o600 means there is no instant at which the
-file exists with the secret in it and a looser mode, and `O_EXCL` means
-we never adopt a file somebody else created at that name with a mode of
-their choosing. A `chmod` after the write can say neither.
+So the config is written through here, and both halves are the point:
 
-**And it is still the atomic write `state.py` already had** (review
-§6.1 #6): a temp file in the same directory, flushed and `fsync`ed,
-then `os.replace`d over the target, so a crash leaves either the old
-file or the new one and never half of one. `os.replace` is a rename, so
-the target takes the temp file's mode -- which is also how a file an
-older build left at 0644 is tightened, on its next write, with nothing
-to migrate.
+  * **Private from the first byte.** `os.open(..., 0o600)` sets the mode
+    at creation. Creating the file and `chmod`-ing it afterwards leaves a
+    window in which another account can open it, and an open descriptor
+    outlives the `chmod`.
+  * **Replaced, not rewritten.** A temp file beside the target, flushed
+    and fsync'd, then `os.replace`. `open("w")` truncates before it
+    writes, so a kill between the two leaves an empty config -- and a
+    driver that boots on defaults, having forgotten its key. The temp is
+    created `O_EXCL`, so a name somebody placed there in advance is
+    refused rather than written through.
 
-The temp name carries the pid and a random tail rather than a fixed
-`.tmp`: with `O_EXCL`, a fixed name left behind by a crash would refuse
-every later write, and a fixed name reused with `O_TRUNC` (what
-`client_keys.py` did) keeps whatever mode the leftover already had.
+A **symlinked** target is written through: the real path is resolved
+first and the temp lives beside *it*, so an operator who linked the file
+somewhere keeps the link. `os.replace` on the link itself would swap the
+link for a regular file.
 
-On Windows the mode bits mean only "not read-only", and what protects
-these files is the ACL the install directory hands down. That is the
-installer's business; this module makes the POSIX half true and leaves
-the Windows half no worse.
+On Windows the mode argument sets only the read-only bit; access there
+is the ACL inherited from the directory, which for a per-user install is
+the user's own profile. The code is the same on both, which is what lets
+a test on this box assert the mode was *asked for*.
+
+Deliberately duplicated in each component rather than shared: components
+share schemas, not code (see CLAUDE.md, "no shared `core` library").
 """
 
 from __future__ import annotations
 
+import contextlib
 import os
 import secrets
+import uuid
 from pathlib import Path
 
-__all__ = ["PRIVATE_MODE", "write_private"]
+__all__ = ["PRIVATE_MODE", "write_private", "write_private_text"]
 
 PRIVATE_MODE = 0o600
 """Owner read and write, nobody else anything."""
 
-# `O_BINARY` exists only on Windows, where omitting it opens the
-# descriptor in text mode and the C runtime rewrites every `\n` it is
-# handed. The bytes we are given are the bytes that should land.
-_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+# Without it a Windows descriptor is in the C runtime's text mode and
+# every "\n" we write becomes "\r\n". Zero, and so a no-op, elsewhere.
+_O_BINARY = getattr(os, "O_BINARY", 0)
+_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY
+
+
+def write_private_text(path: Path, text: str, *, encoding: str = "utf-8") -> None:
+    """Replace `path` with `text`, readable by this account only.
+
+    A symlinked target is written through: the real path is resolved first
+    and the temp lives beside it, so an operator who linked the file keeps
+    the link. Raises what the filesystem raises, after removing the temp
+    file.
+    """
+    target = Path(os.path.realpath(path))
+    temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    data = text.encode(encoding)
+    fd = os.open(temporary, _FLAGS, PRIVATE_MODE)
+    try:
+        try:
+            handle = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
 
 
 def write_private(
@@ -62,27 +88,12 @@ def write_private(
 ) -> None:
     """Replace `path` with `data`, created owner-only, atomically.
 
-    `mode` narrows it further, never wider: the passphrase file is 0400,
-    because nothing should ever write to it in place. Opening a file
-    created 0400 for writing is allowed at creation, and every later
-    write is a new temp file renamed over it, so 0400 costs nothing.
-
-    Raises whatever the write raised, after removing the temp file: a
-    half-written temp beside the config the supervisor reads is litter
-    in the one directory an operator is told to look at. Including
-    `KeyboardInterrupt` and `SystemExit`, because interruptions are the
-    reason this is atomic at all.
+    `mode` narrows it further, never wider (e.g. `0o400` for passphrase
+    files). Creates parent directories if missing.
     """
     payload = data.encode(encoding) if isinstance(data, str) else data
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Same directory, so `os.replace` is a rename within one volume. A
-    # temp under the system temp dir would make it a copy, which is the
-    # non-atomic thing this exists to avoid.
     tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}-{secrets.token_hex(4)}")
-    # POSIX only. On Windows a mode without the write bit sets the
-    # read-only attribute, and a read-only target refuses both the
-    # rename over it and deletion -- and the ACL is what protects the
-    # file there anyway.
     fd = os.open(tmp, _FLAGS, (mode & PRIVATE_MODE) if os.name != "nt" else PRIVATE_MODE)
     try:
         try:
@@ -93,9 +104,6 @@ def write_private(
         with out:
             out.write(payload)
             out.flush()
-            # Before the replace, not after: the ordering is what the
-            # durability depends on, and skipping it would let the
-            # metadata rename land ahead of the data on a crash.
             os.fsync(out.fileno())
         os.replace(tmp, path)
     except BaseException:

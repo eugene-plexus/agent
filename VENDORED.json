@@ -12,6 +12,15 @@
     "src/eugene_plexus_agent/_build.py": {
       "sha256": "291d6e51414837e02dc776428d9952f1b181440c7f3b2a20ce88f0f6fcdbeb53"
     },
+    "src/eugene_plexus_agent/_machine_transport.py": {
+      "sha256": "ba4359b901c0b9b81db521ba27299637246a90612a87902a9677c19fd6d0fb6a"
+    },
+    "src/eugene_plexus_agent/_private_files.py": {
+      "sha256": "a18ea335ca7e3de19c0dccf6aa76ce3d2fb17cf93e123a6800f33c030ade1988"
+    },
+    "src/eugene_plexus_agent/body_limit.py": {
+      "sha256": "19f63ab2b350690c7c11635d8f55024ea18a1ba1d92c1692b05b6898676c7fe0"
+    },
     "src/eugene_plexus_agent/client_admission.py": {
       "sha256": "7425bc55392905cce54c1b85042f018c003d134b28977ad5a7a5575982e0b0ae"
     },

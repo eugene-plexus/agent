@@ -931,3 +931,110 @@ def test_going_ready_forgets_the_samples_so_a_later_load_starts_clean(
     supervisor._readiness["q"] = Loading(detail="loading model")
     assert supervisor.compose(spec).loadProgress is None, "needs a fresh baseline"
     assert supervisor.compose(spec).loadProgress is not None
+
+
+def test_planner_maps_every_declared_path_flag_from_library_spelling(tmp_path: Path) -> None:
+    """agent#56: every declared path flag (`file_path`, `path_list`, and
+    `PATH_FLAG_KEYS`) is mapped from Library spelling to this node's local
+    spelling at launch, not only `modelPath` and drafting companion."""
+    from eugene_plexus_agent.engines.kev import KevAdapter
+    from eugene_plexus_agent.engines.mlx import MlxAdapter
+    from eugene_plexus_agent.engines.vllm import VllmAdapter
+    from eugene_plexus_agent.model_paths import PathRule
+
+    mount = PathRule(source="/models", target="Z:\\models")
+
+    # llama.cpp: projectorPath, chatTemplateFile, draftModelPath
+    llama_spec = RuntimeSpec.model_validate(
+        {
+            "name": "llama-paths",
+            "engine": "llama_cpp",
+            "modelPath": "/models/qwen/model.gguf",
+            "port": 8090,
+            "flags": {
+                "projectorPath": "/models/qwen/mmproj.gguf",
+                "chatTemplateFile": "/models/qwen/template.jinja",
+                "draftModelPath": "/models/qwen/draft.gguf",
+            },
+        }
+    )
+    llama_planner = _RuntimePlanner(
+        llama_spec,
+        LlamaCppAdapter(),
+        logging.getLogger("test"),
+        inherited_rules=lambda: [mount],
+    )
+    launched_llama = llama_planner._launch_spec()
+    assert launched_llama.modelPath == "Z:\\models\\qwen\\model.gguf"
+    assert launched_llama.flags is not None
+    assert launched_llama.flags["projectorPath"] == "Z:\\models\\qwen\\mmproj.gguf"
+    assert launched_llama.flags["chatTemplateFile"] == "Z:\\models\\qwen\\template.jinja"
+    assert launched_llama.flags["draftModelPath"] == "Z:\\models\\qwen\\draft.gguf"
+
+    # vLLM: tokenizer (file_path) and draftModelPath
+    vllm_spec = RuntimeSpec.model_validate(
+        {
+            "name": "vllm-paths",
+            "engine": "vllm",
+            "modelPath": "/models/qwen-hf",
+            "port": 8091,
+            "flags": {
+                "tokenizer": "/models/qwen-hf/tok",
+                "draftModelPath": "/models/qwen-draft",
+            },
+        }
+    )
+    vllm_planner = _RuntimePlanner(
+        vllm_spec,
+        VllmAdapter(),
+        logging.getLogger("test"),
+        inherited_rules=lambda: [mount],
+    )
+    launched_vllm = vllm_planner._launch_spec()
+    assert launched_vllm.flags is not None
+    assert launched_vllm.flags["tokenizer"] == "Z:\\models\\qwen-hf\\tok"
+    assert launched_vllm.flags["draftModelPath"] == "Z:\\models\\qwen-draft"
+
+    # MLX: draftModel and adapterPath
+    mlx_spec = RuntimeSpec.model_validate(
+        {
+            "name": "mlx-paths",
+            "engine": "mlx",
+            "modelPath": "/models/mlx-model",
+            "port": 8092,
+            "flags": {
+                "draftModel": "/models/mlx-draft",
+                "adapterPath": "/models/mlx-lora",
+            },
+        }
+    )
+    mlx_planner = _RuntimePlanner(
+        mlx_spec,
+        MlxAdapter(),
+        logging.getLogger("test"),
+        inherited_rules=lambda: [mount],
+    )
+    launched_mlx = mlx_planner._launch_spec()
+    assert launched_mlx.flags is not None
+    assert launched_mlx.flags["draftModel"] == "Z:\\models\\mlx-draft"
+    assert launched_mlx.flags["adapterPath"] == "Z:\\models\\mlx-lora"
+
+    # KEV: fallback
+    kev_spec = RuntimeSpec.model_validate(
+        {
+            "name": "kev-paths",
+            "engine": "kev",
+            "modelPath": "/models/kev-run",
+            "port": 8093,
+            "flags": {"fallback": "/models/kev-base"},
+        }
+    )
+    kev_planner = _RuntimePlanner(
+        kev_spec,
+        KevAdapter(),
+        logging.getLogger("test"),
+        inherited_rules=lambda: [mount],
+    )
+    launched_kev = kev_planner._launch_spec()
+    assert launched_kev.flags is not None
+    assert launched_kev.flags["fallback"] == "Z:\\models\\kev-base"

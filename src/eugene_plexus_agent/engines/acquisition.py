@@ -43,7 +43,7 @@ import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import urlparse
 
 from .._generated.models import EngineInstall, EngineKind, State
@@ -1309,16 +1309,23 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+#: Bounds enforced on zip archives before extraction (zip-bomb defense).
+MAX_ARCHIVE_ENTRIES = 10_000
+MAX_ARCHIVE_BYTES = 10 * 1024 * 1024 * 1024  # 10 GiB
+
+
 def _extract(archive: Path, destination: Path) -> None:
     name = archive.name.lower()
     try:
         if name.endswith(".zip"):
             with zipfile.ZipFile(archive) as zf:
-                _guard_members(archive, zf.namelist())
+                infos = zf.infolist()
+                _guard_zip_limits(archive, infos)
+                _guard_members(archive, [info.filename for info in infos], destination)
                 zf.extractall(destination)
         elif name.endswith((".tar.gz", ".tgz")):
             with tarfile.open(archive, mode="r:gz") as tf:
-                _guard_members(archive, tf.getnames())
+                _guard_members(archive, tf.getnames(), destination)
                 # `data` filter rejects absolute paths, traversal and special
                 # files. Explicit because it is only the default from 3.14 and
                 # CI runs 3.12.
@@ -1329,18 +1336,62 @@ def _extract(archive: Path, destination: Path) -> None:
         raise AcquisitionError(f"extracting {archive.name} failed: {e}") from e
 
 
-def _guard_members(archive: Path, names: list[str]) -> None:
+def _guard_zip_limits(archive: Path, infos: list[zipfile.ZipInfo]) -> None:
+    """Refuse archives with excessive entry counts or uncompressed size."""
+    if len(infos) > MAX_ARCHIVE_ENTRIES:
+        raise AcquisitionError(
+            f"{archive.name} has {len(infos)} entries, exceeding the "
+            f"{MAX_ARCHIVE_ENTRIES} limit; refusing to extract"
+        )
+    total_bytes = 0
+    for info in infos:
+        if info.file_size < 0:
+            raise AcquisitionError(
+                f"{archive.name} contains an entry with negative size {info.file_size}; "
+                "refusing to extract"
+            )
+        total_bytes += info.file_size
+        if total_bytes > MAX_ARCHIVE_BYTES:
+            raise AcquisitionError(
+                f"{archive.name} expands to more than {MAX_ARCHIVE_BYTES} bytes; "
+                "refusing to extract"
+            )
+
+
+def _guard_members(archive: Path, names: list[str], destination: Path | None = None) -> None:
     """Refuse an archive that would write outside the destination.
 
     `tarfile`'s data filter covers the tar case, but zipfile has no
     equivalent and these archives come off the internet.
     """
+    dest_root = destination.resolve() if destination is not None else None
     for name in names:
-        path = Path(name)
-        if path.is_absolute() or ".." in path.parts:
+        if "\x00" in name or "\\" in name:
             raise AcquisitionError(
                 f"{archive.name} contains an unsafe path {name!r}; refusing to extract"
             )
+        path = Path(name)
+        posix = PurePosixPath(name)
+        win = PureWindowsPath(name)
+        if (
+            path.is_absolute()
+            or posix.is_absolute()
+            or win.is_absolute()
+            or bool(path.drive)
+            or bool(win.drive)
+            or ".." in path.parts
+            or ".." in posix.parts
+            or any(":" in part for part in posix.parts)
+        ):
+            raise AcquisitionError(
+                f"{archive.name} contains an unsafe path {name!r}; refusing to extract"
+            )
+        if dest_root is not None:
+            resolved = (dest_root / name).resolve()
+            if not resolved.is_relative_to(dest_root):
+                raise AcquisitionError(
+                    f"{archive.name} contains an unsafe path {name!r}; refusing to extract"
+                )
 
 
 def _find_binary(root: Path, binary_name: str) -> Path | None:
