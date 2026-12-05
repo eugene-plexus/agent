@@ -799,3 +799,27 @@ def test_the_cache_settings_show_the_default_that_is_passed(adapter: LlamaCppAda
     for key in ("cacheRam", "cacheReuse", "ctxCheckpoints"):
         assert fields[key].unsetMeans, key
         assert fields[key].requiresRestart is True
+
+
+# --------------------------------------------------------------------------- #
+# Declarative engine registry
+# --------------------------------------------------------------------------- #
+
+
+def test_every_engine_kind_resolves_through_registry() -> None:
+    from eugene_plexus_agent.engines import _REGISTRY, ADAPTERS, adapter_for
+
+    for kind in EngineKind:
+        assert kind in _REGISTRY, f"{kind.value} missing from _REGISTRY"
+        assert kind in ADAPTERS, f"{kind.value} missing from ADAPTERS"
+        resolved = adapter_for(kind)
+        assert resolved is not None, f"adapter_for({kind.value}) returned None"
+        assert resolved is ADAPTERS[kind]
+        assert resolved.kind is kind
+
+
+def test_duplicate_engine_registration_is_rejected() -> None:
+    from eugene_plexus_agent.engines import register_engine
+
+    with pytest.raises(ValueError, match="already registered"):
+        register_engine(EngineKind.llama_cpp, LlamaCppAdapter)

@@ -7,6 +7,8 @@ the enum and this table are two views of the same fact.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from .._generated.models import EngineKind
 from .base import (
     DiscoveredBinary,
@@ -25,13 +27,33 @@ from .mlx import MlxAdapter
 from .strata import StrataAdapter
 from .vllm import VllmAdapter
 
-ADAPTERS: dict[EngineKind, EngineAdapter] = {
-    EngineKind.llama_cpp: LlamaCppAdapter(),
-    EngineKind.vllm: VllmAdapter(),
-    EngineKind.mlx: MlxAdapter(),
-    EngineKind.kev: KevAdapter(),
-    EngineKind.strata: StrataAdapter(),
-}
+AdapterFactory = Callable[[], EngineAdapter]
+
+_REGISTRY: dict[EngineKind, AdapterFactory] = {}
+ADAPTERS: dict[EngineKind, EngineAdapter] = {}
+
+
+def register_engine(kind: EngineKind, factory: AdapterFactory) -> AdapterFactory:
+    """Register an adapter factory for `kind`.
+
+    Raises ValueError on duplicate registration so two adapters can never
+    silently shadow each other for the same `EngineKind`.
+    """
+    if kind in _REGISTRY:
+        raise ValueError(f"engine adapter already registered for {kind.value!r}")
+    _REGISTRY[kind] = factory
+    ADAPTERS[kind] = factory()
+    return factory
+
+
+for _kind, _factory in (
+    (EngineKind.llama_cpp, LlamaCppAdapter),
+    (EngineKind.vllm, VllmAdapter),
+    (EngineKind.mlx, MlxAdapter),
+    (EngineKind.kev, KevAdapter),
+    (EngineKind.strata, StrataAdapter),
+):
+    register_engine(_kind, _factory)
 
 
 def adapter_for(kind: EngineKind) -> EngineAdapter | None:
@@ -41,11 +63,16 @@ def adapter_for(kind: EngineKind) -> EngineAdapter | None:
     written by a newer agent can name a kind this build doesn't
     implement.
     """
-    return ADAPTERS.get(kind)
+    adapter = ADAPTERS.get(kind)
+    if adapter is None and kind in _REGISTRY:
+        adapter = _REGISTRY[kind]()
+        ADAPTERS[kind] = adapter
+    return adapter
 
 
 __all__ = [
     "ADAPTERS",
+    "AdapterFactory",
     "DiscoveredBinary",
     "EngineAdapter",
     "EngineUnavailableError",
@@ -56,8 +83,10 @@ __all__ = [
     "NotAnswering",
     "Readiness",
     "Ready",
+    "StrataAdapter",
     "VllmAdapter",
     "adapter_for",
     "default_model_alias",
     "interpret_readiness",
+    "register_engine",
 ]

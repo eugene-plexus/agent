@@ -307,3 +307,51 @@ def test_a_variable_that_steers_the_container_program_is_refused(
 def test_a_name_that_is_not_a_variable_is_refused(model: Path, tmp_path: Path, name: str) -> None:
     with pytest.raises(ValueError, match="not a variable name"):
         _launch(model, tmp_path, _spec(model, env={name: "x"}))
+
+
+def test_container_base_reexports_and_primitives(tmp_path: Path) -> None:
+    """vllm_container re-exports the audited container_base primitives identically."""
+    from eugene_plexus_agent.engines import container_base as cb
+
+    assert vc.by_digest is cb.by_digest
+    assert vc.steers_the_cli is cb.steers_the_cli
+    assert vc.Context is cb.Context
+    assert vc.ContainerLaunch is cb.ContainerLaunch
+    assert vc.Mount is cb.Mount
+    assert vc.Gpu is cb.Gpu
+    assert vc.gpu_for is cb.gpu_for
+
+    assert cb.steers_the_cli("DOCKER_HOST")
+    assert cb.steers_the_cli("PATH")
+    assert not cb.steers_the_cli("HF_TOKEN")
+
+    validated, pins = cb.validate_container_env(
+        {"CUDA_VISIBLE_DEVICES": "0,1", "MY_FLAG": 42},
+        gpu=cb.Gpu.nvidia,
+    )
+    assert validated == {"MY_FLAG": "42"}
+    assert pins == "0,1"
+
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    mount, inside_path, _ = cb.mount_readonly_folder(str(model_dir))
+    name, argv = cb.build_run_argv(
+        context=_context(tmp_path),
+        runtime_name="custom-rt",
+        host="127.0.0.1",
+        host_port=9000,
+        container_port=8080,
+        shm_size="4g",
+        mounts=[mount],
+        pins=None,
+        env_names=("MY_FLAG",),
+        entrypoint=None,
+        engine_args=["--model", inside_path],
+    )
+    assert name == f"ep-{AGENT}-custom-rt"
+    assert "--entrypoint" not in argv
+    assert "--pull" in argv and argv[argv.index("--pull") + 1] == "never"
+    assert (
+        "--security-opt" in argv and argv[argv.index("--security-opt") + 1] == "no-new-privileges"
+    )
+    assert argv[-3:] == [IMAGE, "--model", "/models/model"]
