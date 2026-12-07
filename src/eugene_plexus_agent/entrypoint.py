@@ -19,7 +19,6 @@ import os
 import re
 import secrets
 import subprocess
-from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -468,6 +467,14 @@ def prepare(settings: Any) -> EntryConfig | None:
     if settings._entrypoint_prepared:
         ready: EntryConfig | None = settings._entrypoint_ready
         return ready
+    deadline = entrypoint_setup.pending_deadline(settings)
+    if deadline is not None and deadline <= entrypoint_setup._now():
+        # agent#29: a pending setup whose recorded confirmation window already
+        # elapsed (for example across a crash/restart loop) reverts immediately
+        # on startup rather than granting a fresh window.
+        entrypoint_setup.revert(settings, f"not confirmed before {deadline.isoformat()}")
+        settings.entrypoint_config = settings._entrypoint_named
+        return prepare(settings)
     try:
         config = resolve(settings)
         if config is not None:
@@ -1175,6 +1182,10 @@ class EntryPoint:
                     path.unlink()
 
 
+def _supported_os() -> bool:
+    return os.name == "posix"
+
+
 def install(app: Any) -> None:
     from . import entrypoint_setup
 
@@ -1188,12 +1199,10 @@ def install(app: Any) -> None:
     app.state.entrypoint_config = config
     app.state.entrypoint_token = secrets.token_urlsafe(32) if config else None
     app.state.entrypoint_confirm_by = (
-        datetime.now(UTC) + timedelta(seconds=settings.entrypoint_confirm_seconds)
-        if config is not None and entrypoint_setup.pending(settings) is not None
-        else None
+        entrypoint_setup.pending_deadline(settings) if config is not None else None
     )
     if config:
-        if os.name != "posix":
+        if not _supported_os():
             raise ValueError("the managed HTTPS entry point is supported in Linux containers")
         # The local CA was provisioned by `prepare`, before children construct
         # their cached SSL contexts. All artifacts stay in this installation;

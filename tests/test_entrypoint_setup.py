@@ -195,6 +195,86 @@ async def test_a_confirmed_configuration_stays(tmp_path):
     assert not getattr(app.state, "restart_requested", False)
 
 
+async def test_pending_deadline_persists_across_restart_and_reverts_at_original_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, can_run: list[EntryConfig]
+) -> None:
+    """agent#29: restarting the agent halfway through the confirmation window
+    keeps the original deadline recorded at apply time instead of starting a
+    fresh window."""
+    t0 = datetime(2026, 12, 7, 18, 0, 0, tzinfo=UTC)
+    clock = [t0]
+    monkeypatch.setattr(entrypoint_setup, "_now", lambda: clock[0])
+    monkeypatch.setattr(entrypoint, "_supported_os", lambda: True)
+
+    settings1 = _settings(tmp_path, entrypoint_confirm_seconds=600)
+    deadline = entrypoint_setup.save_applied(settings1, as_text(proxy_config()))
+    assert deadline == t0 + timedelta(seconds=600)
+
+    # Half the window passes, then a second app instance starts on the same state dir.
+    clock[0] = t0 + timedelta(seconds=300)
+    settings2 = _settings(tmp_path, entrypoint_confirm_seconds=600)
+    app2 = FastAPI()
+    app2.state.settings = settings2
+    app2.state.uvicorn_server = SimpleNamespace(should_exit=False)
+    entrypoint.install(app2)
+
+    assert app2.state.entrypoint_confirm_by == deadline
+
+    # At the original deadline (not a fresh +600s after restart), watch_approval reverts.
+    clock[0] = deadline + timedelta(seconds=1)
+    await entrypoint_setup.watch_approval(app2)
+    await asyncio.sleep(0.05)
+    assert entrypoint_setup.pending(settings2) is None
+    assert not entrypoint_setup.default_path(settings2).exists()
+    assert app2.state.restart_requested and app2.state.uvicorn_server.should_exit
+
+
+def test_startup_with_expired_pending_deadline_reverts_immediately_with_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, can_run: list[EntryConfig]
+) -> None:
+    """agent#29: if the recorded confirmation deadline is already in the past
+    when the agent starts, prepare() reverts immediately with the reason
+    'not confirmed before <time>'."""
+    t0 = datetime(2026, 12, 7, 18, 0, 0, tzinfo=UTC)
+    clock = [t0]
+    monkeypatch.setattr(entrypoint_setup, "_now", lambda: clock[0])
+    monkeypatch.setattr(entrypoint, "_supported_os", lambda: True)
+
+    settings1 = _settings(tmp_path, entrypoint_confirm_seconds=600)
+    deadline = entrypoint_setup.save_applied(settings1, as_text(proxy_config()))
+
+    # Restart after the deadline has already passed.
+    clock[0] = deadline + timedelta(seconds=10)
+    settings2 = _settings(tmp_path, entrypoint_confirm_seconds=600)
+    app2 = FastAPI()
+    app2.state.settings = settings2
+    entrypoint.install(app2)
+
+    assert app2.state.entrypoint_config is None
+    assert app2.state.entrypoint_confirm_by is None
+    assert entrypoint_setup.pending(settings2) is None
+    assert not entrypoint_setup.default_path(settings2).exists()
+    assert entrypoint_setup.default_path(settings2).with_name(
+        "entrypoint.json.reverted"
+    ).read_text() == as_text(proxy_config())
+    reason = entrypoint_setup.reverted(settings2)
+    assert reason is not None
+    assert f"not confirmed before {deadline.isoformat()}" in reason
+
+
+def test_pending_deadline_falls_back_to_applied_at_for_older_pending_files(
+    tmp_path: Path,
+) -> None:
+    """agent#29: a pending.json written before confirmBy was recorded still
+    derives the original deadline from appliedAt + entrypoint_confirm_seconds."""
+    t0 = datetime(2026, 12, 7, 18, 0, 0, tzinfo=UTC)
+    settings = _settings(tmp_path, entrypoint_confirm_seconds=600)
+    entrypoint_setup._write_marker(
+        settings, entrypoint_setup._PENDING, {"appliedAt": t0.isoformat(), "previous": None}
+    )
+    assert entrypoint_setup.pending_deadline(settings) == t0 + timedelta(seconds=600)
+
+
 async def test_proxy_metadata_marks_requests_that_came_through_it():
     app = FastAPI()
 
@@ -291,10 +371,13 @@ def test_apply_checks_saves_on_approval_and_restarts(
     saved = json.loads(entrypoint_setup.default_path(settings).read_text())
     assert EntryConfig.model_validate(saved) == proxy_config()
     assert checked == [proxy_config()]
-    assert entrypoint_setup.pending(settings) == {
-        "appliedAt": entrypoint_setup.pending(settings)["appliedAt"],  # type: ignore[index]
+    saved_pending = entrypoint_setup.pending(settings)
+    assert saved_pending == {
+        "appliedAt": saved_pending["appliedAt"],  # type: ignore[index]
+        "confirmBy": saved_pending["confirmBy"],  # type: ignore[index]
         "previous": None,
     }
+    assert datetime.fromisoformat(saved_pending["confirmBy"]) == confirm_by  # type: ignore[index]
     assert restarts == ["Settings applied an HTTPS setup"]
 
 
