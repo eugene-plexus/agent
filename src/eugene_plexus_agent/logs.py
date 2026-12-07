@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import re
 import threading
@@ -160,9 +161,45 @@ def _lines_backwards(path: Path, block: int = 64 * 1024) -> Iterator[str]:
             yield rest.decode("utf-8", errors="replace").rstrip("\r")
 
 
+# Uvicorn access-log lines emitted for `GET /v1/logs*` (and proxied
+# `/api/proxy/<target>/v1/logs*`) echo the caller's `?contains=` search term
+# into `logs/agent.log`, making a search match itself (agent#28).
+_LOG_READ_PATH = re.compile(r"^(?:/api/proxy/[^/\s?]+)?/v1/logs(?:/stream)?(?:\?[^\s]*)?$")
+_LOG_READ_ACCESS = re.compile(
+    r'"GET (?:/api/proxy/[^/\s?"]+)?/v1/logs(?:/stream)?(?:\?[^"\s]*)? HTTP/[^"]+"'
+)
+
+
+def is_log_read_access(line: Line) -> bool:
+    """Whether `line` is uvicorn's access entry for reading/following logs."""
+    return line.source == AGENT_SOURCE and _LOG_READ_ACCESS.search(line.text) is not None
+
+
+class _IgnoreLogReadAccess(logging.Filter):
+    """Drop `uvicorn.access` records for `GET /v1/logs*` and proxied
+    `/api/proxy/<target>/v1/logs*` requests (agent#28)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 3:
+            method, path = args[1], args[2]
+            if method == "GET" and isinstance(path, str) and _LOG_READ_PATH.match(path):
+                return False
+        return _LOG_READ_ACCESS.search(record.getMessage()) is None
+
+
+def install_access_log_filter(logger: logging.Logger | None = None) -> None:
+    """Attach `_IgnoreLogReadAccess` once to `uvicorn.access` (or `logger`)."""
+    target = logger if logger is not None else logging.getLogger("uvicorn.access")
+    if not any(isinstance(existing, _IgnoreLogReadAccess) for existing in target.filters):
+        target.addFilter(_IgnoreLogReadAccess())
+
+
 def matches(
     line: Line, *, sources: Sequence[str] | None, contains: str | None, since: datetime | None
 ) -> bool:
+    if is_log_read_access(line):
+        return False
     if sources and line.source not in sources:
         return False
     if contains and contains.lower() not in line.text.lower():
