@@ -39,7 +39,15 @@ def test_the_shipped_list_is_a_real_one() -> None:
     shipped = llama_architectures.shipped()
     assert llama_architectures.build_tag(shipped.tag) == shipped.tag
     assert len(shipped.names) >= llama_architectures.MIN_NAMES
-    assert {"llama", "qwen3", "gemma3"} <= set(shipped.names)
+    assert {
+        "llama",
+        "qwen3",
+        "gemma3",
+        "qwen4exp",
+        "deepseek41",
+        "hy_v4_flash",
+        "mistral-large4",
+    } <= set(shipped.names)
     assert list(shipped.names) == sorted(set(shipped.names))
 
 
