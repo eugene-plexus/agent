@@ -1,4 +1,4 @@
-"""Strata v0.1.39's ordered cards, layer boundaries and answer projection."""
+"""Strata v0.2.28 ordered cards, layer boundaries and answer projection."""
 
 from __future__ import annotations
 
@@ -34,9 +34,24 @@ def gpu_selection(value: object) -> list[int]:
     return list(value)
 
 
+SUPPORTED_CARD_KINDS = (
+    ComputeDeviceKind.cuda,
+    ComputeDeviceKind.rocm,
+    ComputeDeviceKind.metal,
+    ComputeDeviceKind.xpu,
+)
+
+
+def _is_compatible_card(device: ComputeDevice) -> bool:
+    if device.kind not in SUPPORTED_CARD_KINDS:
+        return False
+    # Apple Silicon Metal uses unified memory by design; discrete cards elsewhere.
+    return not device.sharedMemory or device.kind is ComputeDeviceKind.metal
+
+
 def selected_cards(snapshot: DeviceSnapshot, value: object = None) -> list[ComputeDevice]:
-    """Automatic selection may use CPU; explicit cards require discrete CUDA."""
-    cards = [d for d in snapshot.devices if d.kind is ComputeDeviceKind.cuda and not d.sharedMemory]
+    """Automatic selection may use CPU; explicit cards require a supported GPU."""
+    cards = [d for d in snapshot.devices if _is_compatible_card(d)]
     if value is None:
         if not cards:
             return []
@@ -51,7 +66,8 @@ def selected_cards(snapshot: DeviceSnapshot, value: object = None) -> list[Compu
                 ", ".join(d.kind.value for d in observed) or "not present in this node's inventory"
             )
             raise ValueError(
-                f"Strata card {index} is {cause}; this engine requires a discrete CUDA card"
+                f"Strata card {index} is {cause}; this engine requires a compatible GPU "
+                "(CUDA, ROCm/HIP, Metal, or SYCL)"
             )
         out.append(found)
     return out

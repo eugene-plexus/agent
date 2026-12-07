@@ -1,4 +1,4 @@
-"""Experimental, prepared-config Strata integration (upstream v0.1.39).
+"""Experimental, prepared-config Strata integration (upstream v0.2.28).
 
 The HTTP server owns the native child. Text chat, with optional parallel requests;
 weights/tokenizers/MTP packs stay in the operator's model folder.
@@ -64,12 +64,23 @@ from .strata_models import (
     supported_here,
 )
 
-VERSION = "v0.1.39"
-COMMIT = "6f32ec070f23ced9f50e704d854d775da52591ab"
+VERSION = "v0.2.28"
+COMMIT = "e654c31512de7dce66cd767c210ffb28d8e26fb9"
 
 # A deliberately small native surface. Unknown switches are refused, never
 # silently discarded. In particular no output files, commands or plugin loading.
-PATH_ARGS = {"--pack", "--native", "--ple-gguf", "--expert-profile", "--mtp"}
+PATH_ARGS = {
+    "--pack",
+    "--native",
+    "--native-dense-gguf",
+    "--ple-gguf",
+    "--expert-profile",
+    "--mtp",
+    "--engram",
+    "--loop",
+    "--draft-model",
+    "--conversation-cache-dir",
+}
 VALUE_ARGS = {
     "--expert-cache",
     "--prefill",
@@ -83,10 +94,27 @@ VALUE_ARGS = {
     "--kv-resident",
     "--resident-budget-gib",
     "--vram-reserve-mib",
+    "--peer-reserve-mib",
+    "--vram-budget-gib",
+    "--ram-budget-gib",
     "--pool-workers",
     "--pcie-frac",
+    "--effort",
+    "--thinking",
+    "--drafter",
+    "--draft-beam",
+    "--conversation-cache-gb",
+    "--expert-skip",
+    "--cpu-coexec",
 }
-BOOL_ARGS = {"--resident-experts", "--mmap-experts", "--vision", "--remote-expert-opt"}
+BOOL_ARGS = {
+    "--resident-experts",
+    "--mmap-experts",
+    "--vision",
+    "--remote-expert-opt",
+    "--turbo-ssd",
+    "--draft-adapt",
+}
 #: The arguments naming the source model's own files, its GGUF shards: a
 #: node copies them as that model's, and a provenance file does not list them.
 SOURCE_ARGS = frozenset({"--native", "--ple-gguf", "vision.model"})
@@ -94,6 +122,13 @@ SOURCE_ARGS = frozenset({"--native", "--ple-gguf", "vision.model"})
 #: the MTP helper once per data folder): kept while any of them is (LS7).
 SHARED_ARGS = frozenset({"--mtp", "vision.mmproj"})
 PASS_KEYS = {
+    "arch",
+    "shape_title",
+    "qwen4_mtp_spec",
+    "conversation_cache_gb",
+    "drafting",
+    "effort",
+    "thinking",
     "sampling",
     "reasoning_budget_tokens",
     "repeat_stop_tokens",
@@ -344,8 +379,12 @@ def prepared_config(
         parallel = cfg.get("parallel", 1)
         if type(parallel) is not int or not 1 <= parallel <= 8:
             raise ValueError("parallel must be a whole number from 1 to 8")
-        if cfg.get("cuda", 13) != 13 or cfg.get("backend", "cuda") != "cuda":
-            raise ValueError("this recipe supports the CUDA 13 engine only")
+        if cfg.get("backend", "cuda") not in ("cuda", "hip", "metal", "sycl"):
+            raise ValueError(
+                f"unsupported backend {cfg.get('backend')!r}; expected cuda, hip, metal, or sycl"
+            )
+        if cfg.get("backend", "cuda") == "cuda" and cfg.get("cuda", 13) not in (12, 13):
+            raise ValueError("Strata supports CUDA 12 or 13 engines only")
         cwd = Path(cfg.get("cwd") or path.parent)
         if not cwd.is_absolute():
             cwd = path.parent / cwd
@@ -441,9 +480,24 @@ def prepared_config(
         for name in ("vocab.json", "merges.txt", "token_type.json"):
             if not (tokenizer / name).is_file():
                 raise ValueError(f"prepared tokenizer is missing {name}")
-        native = root / "engine" / ("strata.exe" if os.name == "nt" else "strata")
-        if not native.is_file():
-            raise ValueError(f"native engine is missing: {native}")
+        from . import strata_install
+
+        exe_raw = cfg.get("exe")
+        if isinstance(exe_raw, str) and exe_raw.startswith(strata_install.COMPONENT_PREFIX):
+            try:
+                native = strata_install.resolve_component_binary(root, exe_raw)
+            except FileNotFoundError as exc:
+                raise ValueError(
+                    f"{exc}; prepare or install the matching Strata shape engine first"
+                ) from exc
+        else:
+            try:
+                native = strata_install.resolve_component_binary(root, "component:strata-engine")
+            except FileNotFoundError as exc:
+                legacy = root / "engine" / ("strata.exe" if os.name == "nt" else "strata")
+                if not legacy.is_file():
+                    raise ValueError(f"native engine is missing: {legacy}") from exc
+                native = legacy
         vision = cfg.get("vision")
         normalized_vision: dict[str, object] = {}
         if vision is not None and vision is not False:
@@ -454,9 +508,10 @@ def prepared_config(
             unknown = set(vision) - {"exe", "mmproj", "model", "gpu", "max_tokens", "threads"}
             if unknown:
                 raise ValueError("unsupported vision settings: " + ", ".join(sorted(unknown)))
-            encoder = (
-                root / "engine" / ("strata-vision.exe" if os.name == "nt" else "strata-vision")
-            )
+            vision_name = "strata-vision.exe" if os.name == "nt" else "strata-vision"
+            encoder = native.parent / vision_name
+            if not encoder.is_file():
+                encoder = root / "engine" / vision_name
             if not encoder.is_file():
                 raise ValueError(f"vision encoder is missing: {encoder}; reinstall Strata")
             normalized_vision = {
@@ -495,8 +550,13 @@ def prepared_config(
         raise SpawnPlanError(f"Strata prepared config {path}: {exc}") from exc
 
 
-#: The cards Strata runs on: NVIDIA, and AMD through its HIP engine.
-STRATA_CARDS = (ComputeDeviceKind.cuda, ComputeDeviceKind.rocm)
+#: The cards Strata runs on: NVIDIA CUDA, AMD HIP, Apple Metal, and Intel SYCL.
+STRATA_CARDS = (
+    ComputeDeviceKind.cuda,
+    ComputeDeviceKind.rocm,
+    ComputeDeviceKind.metal,
+    ComputeDeviceKind.xpu,
+)
 
 
 def strata_card(snapshot: DeviceSnapshot) -> ComputeDevice | None:
@@ -506,7 +566,9 @@ def strata_card(snapshot: DeviceSnapshot) -> ComputeDevice | None:
     cards = [
         d
         for d in snapshot.devices
-        if d.kind in STRATA_CARDS and not d.sharedMemory and (d.memoryTotalBytes or 0) > 0
+        if d.kind in STRATA_CARDS
+        and (not d.sharedMemory or d.kind is ComputeDeviceKind.metal)
+        and (d.memoryTotalBytes or 0) > 0
     ]
     if not cards:
         return None
@@ -643,10 +705,22 @@ class StrataAdapter(EngineAdapter):
     answers_while_loading = False
     startup_budget_seconds = 900.0
 
+    def default_env(self, spec: RuntimeSpec, binary: DiscoveredBinary) -> dict[str, str]:
+        from . import strata_install
+
+        root = binary.path.resolve().parent.parent
+        env: dict[str, str] = {}
+        if strata_install.is_bundled_control(root) or strata_install.components_dir(root).is_dir():
+            env["STRATA_COMPONENTS_DIR"] = str(strata_install.components_dir(root))
+            env["PYTHONNOUSERSITE"] = "1"
+        return env
+
     def prepare_config(self, spec: RuntimeSpec, binary: DiscoveredBinary) -> dict[str, object]:
         """Validate without writing files, also used before a model switch."""
+        from . import strata_install
+
         root = binary.path.resolve().parent.parent
-        python = root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        python = strata_install.strata_python(root)
         if not python.is_file():
             raise SpawnPlanError(f"Strata's isolated Python is missing: {python}")
         config = prepared_config(
@@ -669,9 +743,11 @@ class StrataAdapter(EngineAdapter):
         return config
 
     def build_argv(self, spec: RuntimeSpec, binary: DiscoveredBinary, port: int) -> list[str]:
+        from . import strata_install
+
         config = self.prepare_config(spec, binary)
         root = binary.path.resolve().parent.parent
-        python = root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        python = strata_install.strata_python(root)
         # Generated configurations are ours. The model's original config is never
         # changed, and two declarations cannot overwrite each other's alias.
         key = hashlib.sha256(spec.name.encode()).hexdigest()

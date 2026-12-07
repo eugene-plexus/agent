@@ -180,13 +180,17 @@ def test_versions_compare_by_their_numbers() -> None:
 def test_an_entry_needing_a_newer_engine_says_which_one_this_node_has() -> None:
     listed = supported_here(64 * 2**30)
     needs = {m.id: m.preparation.minEngineVersion for m in listed if m.preparation}
-    # setup.py MODELS["UD-IQ4_XS"]["engine"] = (0, 1, 38); no other entry names one.
+    # setup.py MODELS["UD-IQ4_XS"]["engine"] = (0, 1, 38); qwen4-35b-a3b entries require v0.2.28.
     assert needs["unsloth-UD-IQ4_XS"] == "v0.1.38"
-    assert [k for k, v in needs.items() if v] == ["unsloth-UD-IQ4_XS"]
+    q4_ids = [m.id for m in SUPPORTED_MODELS if m.id.startswith("qwen4-35b-a3b-")]
+    assert [k for k, v in needs.items() if v] == ["unsloth-UD-IQ4_XS", *q4_ids]
     old = {m.id: m for m in with_engine_version(listed, "v0.1.37")}
     assert old["unsloth-UD-IQ4_XS"].preparation.engineTooOld == "v0.1.37"
     assert old["IQ2_XS"].preparation.engineTooOld is None
-    for installed in ("v0.1.38", "v0.1.39", None):
+    v0139 = {m.id: m for m in with_engine_version(listed, "v0.1.39")}
+    assert v0139["unsloth-UD-IQ4_XS"].preparation.engineTooOld is None
+    assert v0139["qwen4-35b-a3b-UD-Q4_K_XL"].preparation.engineTooOld == "v0.1.39"
+    for installed in ("v0.2.28", None):
         current = with_engine_version(listed, installed)
         assert all(m.preparation.engineTooOld is None for m in current)
     # The list as published keeps its disk per node (B51) beside the version.

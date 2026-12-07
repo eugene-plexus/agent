@@ -691,9 +691,9 @@ def test_strata_declares_the_prepared_models_it_loads():
     assert [f.value for f in strata.StrataAdapter.model_formats] == ["prepared"]
 
 
-def test_stratas_list_is_upstream_setups_nine_choices():
-    """LS4: read off setup.py at the pinned commit. Nine choices, each a
-    named first shard at a pinned revision, needing preparation."""
+def test_stratas_list_is_upstream_setups_choices():
+    """LS4: read off setup.py + qwen4_family.py at the pinned v0.2.28 release.
+    Each choice is a named first shard at a pinned revision, needing preparation."""
     models = strata_models.SUPPORTED_MODELS
     assert [m.id for m in models] == [
         "Q2_0",
@@ -705,6 +705,12 @@ def test_stratas_list_is_upstream_setups_nine_choices():
         "coder-IQ1_M",
         "unsloth-UD-IQ4_XS",
         "unsloth-UD-Q4_K_XL",
+        "qwen4-35b-a3b-UD-Q4_K_XL",
+        "qwen4-35b-a3b-UD-IQ4_XS",
+        "qwen4-35b-a3b-UD-IQ3_XXS",
+        "qwen4-35b-a3b-UD-Q5_K_XL",
+        "qwen4-35b-a3b-UD-Q6_K_XL",
+        "qwen4-35b-a3b-UD-Q8_K_XL",
     ]
     for m in models:
         assert m.format.value == "gguf" and m.architecture == "qwen4exp"
@@ -712,7 +718,7 @@ def test_stratas_list_is_upstream_setups_nine_choices():
         assert "-00001-of-0000" in m.source.file and m.source.file.endswith(".gguf")
         assert m.source.revision and len(m.source.revision) == 40
         assert m.preparation is not None and m.preparation.recipe == "strata-prepare"
-        assert m.sizeBytes and m.sizeBytes > 50_000_000_000
+        assert m.sizeBytes and m.sizeBytes > 25_000_000_000
         assert m.quantization and m.quantization in m.source.file
     assert [m.id for m in models if m.recommended] == ["IQ2_XS"]
     assert [m.id for m in models if m.experimental] == ["unsloth-UD-Q4_K_XL"]
