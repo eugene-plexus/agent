@@ -1126,12 +1126,16 @@ def _quiet_adapters() -> list[gpu_probe.Adapter]:
 
 
 def _process_trees(roots: Iterable[int]) -> set[int]:
-    """The engine processes and every descendant, by pid."""
+    """The engine processes and every verified descendant, by pid."""
+    from . import process_tree
+
     out: set[int] = set()
     for pid in roots:
         out.add(pid)
         with contextlib.suppress(psutil.Error):
-            out.update(child.pid for child in psutil.Process(pid).children(recursive=True))
+            out.update(
+                child.pid for child in process_tree.verified_descendants(psutil.Process(pid))
+            )
     return out
 
 

@@ -1,5 +1,7 @@
 """A stopped launcher must not leave its engine computing or holding memory."""
 
+from __future__ import annotations
+
 import asyncio
 import contextlib
 import logging
@@ -163,3 +165,173 @@ async def test_runtime_is_tracked_until_stop_finishes() -> None:
         release.set()
         await pending
     assert "held" not in supervisor._processes
+
+
+class _FakeProcess:
+    """Minimal psutil.Process stand-in modeling psutil 7.2.2's recursive bug
+    (comparing descendant create_time to the root rather than its immediate
+    parent) and parent exit/PID-reuse races during enumeration (agent#62)."""
+
+    def __init__(
+        self,
+        pid: int,
+        ppid: int,
+        ctime: float,
+        table: dict[int, _FakeProcess],
+        *,
+        on_enumerate=None,
+    ) -> None:
+        self.pid = pid
+        self._ppid = ppid
+        self._ctime = ctime
+        self._table = table
+        self._running = True
+        self._killed = False
+        self._on_enumerate = on_enumerate
+        table[pid] = self
+
+    def __hash__(self) -> int:
+        return hash((self.pid, self._ctime))
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _FakeProcess) and (self.pid, self._ctime) == (
+            other.pid,
+            other._ctime,
+        )
+
+    def ppid(self) -> int:
+        if not self._running:
+            raise psutil.NoSuchProcess(self.pid)
+        return self._ppid
+
+    def create_time(self) -> float:
+        return self._ctime
+
+    def is_running(self) -> bool:
+        if not self._running:
+            return False
+        current = self._table.get(self.pid)
+        return current is self
+
+    def status(self) -> str:
+        if not self.is_running():
+            raise psutil.NoSuchProcess(self.pid)
+        return psutil.STATUS_RUNNING
+
+    def kill(self) -> None:
+        self._killed = True
+        self._running = False
+
+    def children(self, recursive: bool = False) -> list[_FakeProcess]:
+        if not self.is_running():
+            raise psutil.NoSuchProcess(self.pid)
+        if not recursive:
+            direct = [p for p in list(self._table.values()) if p._ppid == self.pid]
+            if self._on_enumerate is not None:
+                self._on_enumerate(self)
+            return direct
+        # Reproduce psutil 7.2.2's exact recursive behavior: compare every
+        # descendant's create_time against the ROOT (`self._ctime`), not the
+        # immediate parent.
+        found: list[_FakeProcess] = []
+        stack = [self.pid]
+        seen: set[int] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            for candidate in list(self._table.values()):
+                if candidate._ppid == cur and self._ctime <= candidate._ctime:
+                    found.append(candidate)
+                    stack.append(candidate.pid)
+        return found
+
+
+async def test_snapshot_and_finish_reject_alien_process_with_stale_intermediate_ppid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """agent#62: an orphan carrying a stale PPID later reused by an
+    intermediate child is newer than the root but older than its claimed
+    immediate parent; snapshot() and finish() must never claim or kill it."""
+    table: dict[int, _FakeProcess] = {}
+    root = _FakeProcess(100, os.getpid(), 10.0, table)
+    mid = _FakeProcess(200, root.pid, 30.0, table)
+    real_leaf = _FakeProcess(300, mid.pid, 40.0, table)
+    # Alien orphan: created at 20.0 (newer than root 10.0, older than mid 30.0)
+    # with stale ppid == mid.pid.
+    alien = _FakeProcess(400, mid.pid, 20.0, table)
+
+    monkeypatch.setattr(process_tree, "snapshot", real_snapshot)
+    monkeypatch.setattr(psutil, "Process", lambda pid: table[pid])
+    monkeypatch.setattr(process_tree, "GRACE_SECONDS", 0.05)
+    monkeypatch.setattr(process_tree, "KILL_SECONDS", 0.5)
+
+    captured = process_tree.snapshot(root.pid)
+    assert mid in captured
+    assert real_leaf in captured
+    assert alien not in captured
+
+    # Also verify finish() discovering new descendants from `mid` never claims
+    # or kills the alien process while still terminating genuine descendants.
+    await process_tree.finish([mid], name="test-rt", logger=logging.getLogger("tree-test"))
+    assert real_leaf._killed is True
+    assert alien._killed is False
+    assert alien.is_running() is True
+
+
+@pytest.mark.parametrize("race", ["exited", "reused"])
+def test_snapshot_rejects_children_when_parent_changes_during_enumeration(
+    monkeypatch: pytest.MonkeyPatch, race: str
+) -> None:
+    """agent#62: if an intermediate parent exits or its PID is reused during
+    child enumeration, its enumerated batch is rejected."""
+    table: dict[int, _FakeProcess] = {}
+    root = _FakeProcess(100, os.getpid(), 10.0, table)
+
+    def mutate_parent(parent: _FakeProcess) -> None:
+        if race == "exited":
+            parent._running = False
+            table.pop(parent.pid, None)
+        else:
+            # Another unrelated process reused parent's PID with a newer ctime.
+            parent._running = False
+            _FakeProcess(parent.pid, 1, 50.0, table)
+
+    mid = _FakeProcess(200, root.pid, 30.0, table, on_enumerate=mutate_parent)
+    suspect = _FakeProcess(300, mid.pid, 40.0, table)
+
+    monkeypatch.setattr(process_tree, "snapshot", real_snapshot)
+    monkeypatch.setattr(psutil, "Process", lambda pid: table[pid])
+
+    captured = process_tree.snapshot(root.pid)
+    assert suspect not in captured
+
+
+async def test_end_tool_skips_alien_process_with_stale_intermediate_ppid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """agent#62: engine_rollout._end_tool shares the same verified immediate-
+    ancestry check instead of raw psutil.Process.children(recursive=True)."""
+    from eugene_plexus_agent import engine_rollout
+
+    table: dict[int, _FakeProcess] = {}
+    root = _FakeProcess(100, os.getpid(), 10.0, table)
+    mid = _FakeProcess(200, root.pid, 30.0, table)
+    real_leaf = _FakeProcess(300, mid.pid, 40.0, table)
+    alien = _FakeProcess(400, mid.pid, 20.0, table)
+
+    class _FakeSubprocess:
+        pid = root.pid
+
+        def kill(self) -> None:
+            root.kill()
+
+        async def wait(self) -> int:
+            return 0
+
+    monkeypatch.setattr(psutil, "Process", lambda pid: table[pid])
+    await engine_rollout._end_tool(_FakeSubprocess())  # type: ignore[arg-type]
+    assert mid._killed is True
+    assert real_leaf._killed is True
+    assert alien._killed is False
