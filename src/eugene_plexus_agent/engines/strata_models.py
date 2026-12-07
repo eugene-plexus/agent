@@ -38,10 +38,11 @@ from .._generated.models import (
     SpeedProjectionMode,
     SupportedModel,
 )
+from .strata_feed import component_id_for
 
 #: setup.py `CONTEXTS`: the context sizes it offers, which a preparation
 #: fixes (LS5, B50).
-SETUP_CONTEXTS: tuple[int, ...] = (8192, 32768, 65536, 131072, 262144, 393216, 524288)
+SETUP_CONTEXTS: tuple[int, ...] = (8192, 32768, 65536, 131072, 204800, 262144, 393216, 524288)
 
 #: What a GGUF on the list needs before Strata runs it. The same words the
 #: adapter's GGUF requirement carries.
@@ -57,13 +58,15 @@ _QWEN = "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"
 _SWIFT = "ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF"
 _CODER = "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF"
 _UNSLOTH = "unsloth/Qwen3.8-Flash-Next-GGUF"
+_QWEN4_UNSLOTH = "unsloth/Qwen4-35B-A3B-GGUF"
 
-#: setup.py `HF_REVISIONS`.
+#: setup.py `HF_REVISIONS` and `qwen4_family.GGUF_REVISION`.
 _REVISIONS = {
     _QWEN: "ed59f92082b1e93c0e96d60a8b11aab089b52f09",
     _SWIFT: "b22d729eae29b5796f76fb70f91aef549b9fc52c",
     _CODER: "5348543e0147355ac9cbcb031184a3546350988e",
     _UNSLOTH: "38bb39ee97821de2c9009abb7e93950eec396e66",
+    _QWEN4_UNSLOTH: "85a51187d937d87d799be9a10fa30732ee31432c",
 }
 
 #: setup.py `FAMILIES[...]["by"]`.
@@ -72,6 +75,7 @@ _BY = {
     _SWIFT: "UkisAI's fine-tune of Qwen3.8-Flash-Next",
     _CODER: "ISTA-DASLab's coding version",
     _UNSLOTH: "Unsloth's ~4-bit quantizations",
+    _QWEN4_UNSLOTH: "Qwen; Unsloth Dynamic GGUF quantizations (q4_lite engine)",
 }
 
 _SWIFT_ABOUT = (
@@ -231,6 +235,86 @@ SUPPORTED_MODELS: tuple[SupportedModel, ...] = (
         size=111_334_654_784,
         experimental=True,
     ),
+    # Qwen4-35B-A3B Unsloth GGUF builds (Strata v0.2.28 q4_lite shape engine,
+    # qwen4_family.GGUF_QUANTS + GGUF_PLE_SHARDS).
+    _entry(
+        id="qwen4-35b-a3b-UD-Q4_K_XL",
+        title="Qwen4-35B-A3B (Unsloth) UD-Q4_K_XL",
+        repo=_QWEN4_UNSLOTH,
+        file="UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        quantization="UD-Q4_K_XL",
+        about=(
+            "the default Unsloth Qwen4-35B-A3B pick (q4_lite engine); 24.7 GB trunk + "
+            "11.5 GB SSD-mapped PLE shard"
+        ),
+        size=24_719_106_144 + 11_520_258_240,
+        min_engine="v0.2.28",
+    ),
+    _entry(
+        id="qwen4-35b-a3b-UD-IQ4_XS",
+        title="Qwen4-35B-A3B (Unsloth) UD-IQ4_XS",
+        repo=_QWEN4_UNSLOTH,
+        file="UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+        quantization="UD-IQ4_XS",
+        about=(
+            "faster Qwen4-35B-A3B (q4_lite engine), fits fully on a 24 GB card; "
+            "20.5 GB trunk + 11.5 GB SSD-mapped PLE shard"
+        ),
+        size=20_516_282_464 + 11_520_258_240,
+        min_engine="v0.2.28",
+    ),
+    _entry(
+        id="qwen4-35b-a3b-UD-IQ3_XXS",
+        title="Qwen4-35B-A3B (Unsloth) UD-IQ3_XXS",
+        repo=_QWEN4_UNSLOTH,
+        file="UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf",
+        quantization="UD-IQ3_XXS",
+        about=(
+            "the smallest Qwen4-35B-A3B (q4_lite engine), for 12 to 16 GB cards; "
+            "17.2 GB trunk + 11.5 GB SSD-mapped PLE shard"
+        ),
+        size=17_214_963_808 + 11_520_258_240,
+        min_engine="v0.2.28",
+    ),
+    _entry(
+        id="qwen4-35b-a3b-UD-Q5_K_XL",
+        title="Qwen4-35B-A3B (Unsloth) UD-Q5_K_XL",
+        repo=_QWEN4_UNSLOTH,
+        file="UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf",
+        quantization="UD-Q5_K_XL",
+        about=(
+            "higher quality Qwen4-35B-A3B (q4_lite engine); 27.8 GB trunk + "
+            "15.4 GB Q5_1 SSD-mapped PLE shard"
+        ),
+        size=27_838_636_640 + 15_360_344_256,
+        min_engine="v0.2.28",
+    ),
+    _entry(
+        id="qwen4-35b-a3b-UD-Q6_K_XL",
+        title="Qwen4-35B-A3B (Unsloth) UD-Q6_K_XL",
+        repo=_QWEN4_UNSLOTH,
+        file="UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
+        quantization="UD-Q6_K_XL",
+        about=(
+            "near-lossless Qwen4-35B-A3B (q4_lite engine); 30.5 GB trunk + "
+            "21.8 GB Q8_0 SSD-mapped PLE shard"
+        ),
+        size=30_450_999_392 + 21_760_487_616,
+        min_engine="v0.2.28",
+    ),
+    _entry(
+        id="qwen4-35b-a3b-UD-Q8_K_XL",
+        title="Qwen4-35B-A3B (Unsloth) UD-Q8_K_XL",
+        repo=_QWEN4_UNSLOTH,
+        file="UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+        quantization="UD-Q8_K_XL",
+        about=(
+            "the highest quality Unsloth Qwen4-35B-A3B (q4_lite engine); 40.5 GB trunk + "
+            "21.8 GB Q8_0 SSD-mapped PLE shard"
+        ),
+        size=40_530_169_952 + 21_760_487_616,
+        min_engine="v0.2.28",
+    ),
 )
 
 #: The GGUF names Strata's setup accepts: each choice's first shard, without
@@ -254,6 +338,17 @@ class SetupChoice:
     arena_gb: float
     budget: bool = False
     ram_gb: float = 0.0
+    #: Model-shape engine geometry (`q4_lite`, `hy4`, `inkling2`, `ling32`), or
+    #: None for the base `strata-engine`.
+    shape: str | None = None
+    #: Minimum card VRAM (GiB) to hold the full trunk on GPU (q4_lite MoE).
+    vram_min_gb: float = 0.0
+    #: Extra disk (GB) beyond the downloaded GGUF written during preparation.
+    extra_disk_gb: float | None = None
+
+    @property
+    def component_id(self) -> str:
+        return component_id_for(self.shape)
 
     @property
     def tag(self) -> str:
@@ -268,8 +363,7 @@ class SetupChoice:
         return f"{self.name}-{self.model.lower()}"
 
 
-#: setup.py `FAMILIES[f]["name"]`, and `MODELS[m]["arena_gb"]` and
-#: `["ram_gb"]`, by list id.
+#: setup.py `FAMILIES[f]["name"]`, `MODELS[m]`, and `qwen4_family.GGUF_QUANTS`.
 SETUP_CHOICES: dict[str, SetupChoice] = {
     "Q2_0": SetupChoice("qwen", "Q2_0", "qwen3.8-flash-next", 34.0, ram_gb=48),
     "IQ2_XS": SetupChoice("qwen", "IQ2_XS", "qwen3.8-flash-next", 35.5, ram_gb=48),
@@ -283,6 +377,66 @@ SETUP_CHOICES: dict[str, SetupChoice] = {
     ),
     "unsloth-UD-Q4_K_XL": SetupChoice(
         "unsloth", "UD-Q4_K_XL", "qwen3.8-flash-next-unsloth", 77.0, budget=True, ram_gb=48
+    ),
+    "qwen4-35b-a3b-UD-Q4_K_XL": SetupChoice(
+        "qwen4-35b-a3b",
+        "UD-Q4_K_XL",
+        "qwen4-35b-a3b",
+        24.7,
+        ram_gb=32,
+        shape="q4_lite",
+        vram_min_gb=22.0,
+        extra_disk_gb=27.0,
+    ),
+    "qwen4-35b-a3b-UD-IQ4_XS": SetupChoice(
+        "qwen4-35b-a3b",
+        "UD-IQ4_XS",
+        "qwen4-35b-a3b",
+        20.5,
+        ram_gb=28,
+        shape="q4_lite",
+        vram_min_gb=20.0,
+        extra_disk_gb=23.0,
+    ),
+    "qwen4-35b-a3b-UD-IQ3_XXS": SetupChoice(
+        "qwen4-35b-a3b",
+        "UD-IQ3_XXS",
+        "qwen4-35b-a3b",
+        17.2,
+        ram_gb=24,
+        shape="q4_lite",
+        vram_min_gb=16.0,
+        extra_disk_gb=19.5,
+    ),
+    "qwen4-35b-a3b-UD-Q5_K_XL": SetupChoice(
+        "qwen4-35b-a3b",
+        "UD-Q5_K_XL",
+        "qwen4-35b-a3b",
+        27.8,
+        ram_gb=36,
+        shape="q4_lite",
+        vram_min_gb=31.0,
+        extra_disk_gb=30.0,
+    ),
+    "qwen4-35b-a3b-UD-Q6_K_XL": SetupChoice(
+        "qwen4-35b-a3b",
+        "UD-Q6_K_XL",
+        "qwen4-35b-a3b",
+        30.5,
+        ram_gb=40,
+        shape="q4_lite",
+        vram_min_gb=48.0,
+        extra_disk_gb=32.5,
+    ),
+    "qwen4-35b-a3b-UD-Q8_K_XL": SetupChoice(
+        "qwen4-35b-a3b",
+        "UD-Q8_K_XL",
+        "qwen4-35b-a3b",
+        40.5,
+        ram_gb=48,
+        shape="q4_lite",
+        vram_min_gb=60.0,
+        extra_disk_gb=44.5,
     ),
 }
 
@@ -304,12 +458,9 @@ Q2_0_REPACK_GB = 40
 
 def disk_needed(choice: SetupChoice, ram_bytes: int | None) -> int:
     """What setup checks for before it prepares a choice (`main`, its `need`
-    with `--gguf-dir`), in bytes as its `free_gb` counts them (1e9): 8 GB;
-    the experts written into one file when this PC's RAM is short of them
-    (the low-RAM mode, never for a RAM-budget model); 40 GB for Q2_0 on an
-    AVX-512 CPU, counted always since the CPU feature is not read here (the
-    low-RAM file is then not written, as in setup). An unknown RAM counts as
-    short: the larger answer."""
+    with `--gguf-dir`), in bytes as its `free_gb` counts them (1e9)."""
+    if choice.extra_disk_gb is not None:
+        return int(choice.extra_disk_gb * 1e9)
     gb: float = SETUP_DISK_GB
     if choice.family == "qwen" and choice.model == "Q2_0":
         gb += Q2_0_REPACK_GB
@@ -433,6 +584,26 @@ def setup_fit(
         return SetupFit(
             FitVerdict.unknown,
             "no graphics card Strata can use was found here, and its setup's rule is about one",
+        )
+    if choice.shape == "q4_lite" and choice.vram_min_gb > 0:
+        if vram_gib >= choice.vram_min_gb:
+            return SetupFit(
+                FitVerdict.fits,
+                f"fits on the card ({vram_gib:.0f} GiB >= {choice.vram_min_gb:g} GiB trunk floor); "
+                "the PLE shard stays memory-mapped on the SSD",
+                "vram",
+            )
+        if vram_gib + ram_gib >= choice.arena_gb + LOW_RAM_HEADROOM_GB:
+            return SetupFit(
+                FitVerdict.split,
+                f"runs with overflow experts streamed from RAM ({vram_gib:.0f} GiB VRAM, {have}; "
+                f"full GPU fit needs ~{choice.vram_min_gb:g} GiB); the PLE shard stays on the SSD",
+                "low_ram",
+            )
+        return SetupFit(
+            FitVerdict.no,
+            f"needs about {choice.arena_gb + LOW_RAM_HEADROOM_GB:.0f} GiB across VRAM and RAM "
+            f"for the {choice.model} trunk ({vram_gib:.0f} GiB VRAM, {have})",
         )
     slow = (
         "; with under 12 GB of graphics memory most experts stay on the CPU, so it will be slow"

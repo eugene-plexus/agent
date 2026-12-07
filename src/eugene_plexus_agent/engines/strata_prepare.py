@@ -50,6 +50,7 @@ from ..preparation import (
 from ..prepared_facts import facts_fields
 from ..supervisor import SpawnPlanError
 from . import strata_settings as settings
+from .acquisition import AcquisitionError
 from .base import PreparedInspectError
 from .devices import detect_devices
 from .strata import (
@@ -63,7 +64,14 @@ from .strata import (
     prepared_config,
     runtime_lib_dirs,
 )
-from .strata_install import LLAMA_CPP_COMMIT, tools_installed
+from .strata_install import (
+    COMPONENT_PREFIX,
+    LLAMA_CPP_COMMIT,
+    components_dir,
+    ensure_shape_engine,
+    strata_python,
+    tools_installed,
+)
 from .strata_models import SETUP_CONTEXTS, SetupChoice, choice_for_file, disk_needed
 
 RECIPE = "strata-prepare"
@@ -326,7 +334,7 @@ def plan(
 
 
 def venv_python(root: Path) -> Path:
-    return root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    return strata_python(root)
 
 
 def check_tools(root: Path) -> None:
@@ -434,6 +442,8 @@ class StrataPreparation:
             {
                 "APPDATA": str(settings),
                 "XDG_CONFIG_HOME": str(settings),
+                "STRATA_COMPONENTS_DIR": str(components_dir(self.root)),
+                "PYTHONNOUSERSITE": "1",
                 "PYTHONUTF8": "1",
                 "PYTHONIOENCODING": "utf-8",
                 "PYTHONUNBUFFERED": "1",
@@ -464,6 +474,16 @@ class StrataPreparation:
         except ValueError as exc:
             raise PreparationError(str(exc)) from exc
         check_tools(self.root)
+        progress.check_cancelled()
+        if self.choice.shape:
+            progress.step = f"Ensuring Strata {self.choice.component_id} engine"
+            try:
+                ensure_shape_engine(self.root, shape=self.choice.shape)
+            except AcquisitionError as exc:
+                raise PreparationError(
+                    f"Could not install {self.choice.component_id} for {self.supported.title}: "
+                    f"{exc}"
+                ) from exc
         progress.check_cancelled()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         marker = self.data_dir / ENGINE_FILES_MARKER
@@ -722,8 +742,14 @@ class StrataPreparation:
                     vision[key] = self._relative(vision[key])
         # Node-neutral (Troy, LS7): this file lives in the Library and any
         # node may launch it, so nothing of the node that prepared it stays.
-        # A launch writes its own exe, log, libraries, port and name.
+        # Keep `component:...` references (e.g. `component:strata-q4-lite`) so
+        # launching picks the right shape engine on every node; strip absolute
+        # host-specific paths.
+        exe_value = cfg.get("exe")
+        keep_component_exe = isinstance(exe_value, str) and exe_value.startswith(COMPONENT_PREFIX)
         for key in (*OWNED_KEYS, *SETUP_KEYS, "open_browser"):
+            if key == "exe" and keep_component_exe:
+                continue
             cfg.pop(key, None)
         target = self.data_dir / self.config_name
         partial = target.with_name(target.name + ".partial")

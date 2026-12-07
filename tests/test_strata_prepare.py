@@ -426,7 +426,7 @@ def test_a_preparation_makes_a_launchable_model_in_strata_data(build, monkeypatc
     data = work / "Strata-data"
     assert result.entry == data / "strata-iq2_xs.json"
     assert result.name == "qwen3.8-flash-next-iq2_xs"
-    assert result.recipe == "strata-prepare" and result.recipe_version == "v0.1.39"
+    assert result.recipe == "strata-prepare" and result.recipe_version == "v0.2.28"
     assert result.source["repoId"] == "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"
     assert result.source["path"].endswith(FIRST)
     # B48: moved out of the engine's folder, paths relative, cwd dropped,
@@ -710,16 +710,16 @@ def test_the_install_unpacks_only_what_setup_reads(tmp_path):
 
 
 def test_the_install_downloads_the_tools_with_the_engine():
-    """setup.py's LLAMA_CPP_COMMIT at the pinned Strata commit, in the plan."""
+    """v0.2.28 bundles Python and preparation tools inside strata-control alongside the engine."""
     from eugene_plexus_agent._generated.models import HostAccelerator
     from eugene_plexus_agent.engines import strata_install
 
-    assert strata_install.LLAMA_CPP_COMMIT in strata_install.LLAMA_CPP.url
     host = HostAccelerator.model_validate(
         {"os": "windows", "arch": "x64", "accelerator": "cuda", "acceleratorVersion": "13.0"}
     )
     plan = strata_install.plan(host, None, None)
-    assert strata_install.LLAMA_CPP in plan.assets  # type: ignore[union-attr]
+    assert any("strata-control-" in a.name for a in plan.assets)  # type: ignore[union-attr]
+    assert any("strata-engine-" in a.name for a in plan.assets)  # type: ignore[union-attr]
 
 
 def test_a_preparation_without_the_tools_names_the_reinstall(tmp_path):
@@ -837,4 +837,4 @@ def test_the_contexts_offered_are_setups_own():
     here = supported_here(64 * 2**30)
     for model in here:
         assert [c.root for c in model.preparation.contexts] == list(strata_prepare.CONTEXTS)
-    assert strata_prepare.CONTEXTS == (8192, 32768, 65536, 131072, 262144, 393216, 524288)
+    assert strata_prepare.CONTEXTS == (8192, 32768, 65536, 131072, 204800, 262144, 393216, 524288)
