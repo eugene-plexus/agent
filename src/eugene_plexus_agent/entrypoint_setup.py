@@ -105,6 +105,28 @@ def pending(settings: Any) -> dict[str, Any] | None:
     return _read_json(state_dir(settings) / _PENDING)
 
 
+def pending_deadline(settings: Any) -> datetime | None:
+    """Recorded confirmation deadline for the pending setup, or None (agent#29).
+
+    Falls back to `appliedAt + entrypoint_confirm_seconds` for a `pending.json`
+    written before `confirmBy` was recorded.
+    """
+    marker = pending(settings)
+    if marker is None:
+        return None
+    for key, offset in (("confirmBy", 0), ("appliedAt", settings.entrypoint_confirm_seconds)):
+        raw = marker.get(key)
+        if isinstance(raw, str):
+            try:
+                parsed = datetime.fromisoformat(raw)
+            except ValueError:
+                continue
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=UTC)
+            return parsed + timedelta(seconds=offset)
+    return _now() + timedelta(seconds=settings.entrypoint_confirm_seconds)
+
+
 def reverted(settings: Any) -> str | None:
     """Why the last applied configuration went back, until the next apply."""
     record = _read_json(state_dir(settings) / _REVERTED)
@@ -142,12 +164,22 @@ def save_applied(settings: Any, text: str) -> datetime:
         previous = path.read_text(encoding="utf-8") if path.is_file() else None
     # The marker first: a crash between the two writes leaves the old file
     # on approval, and going back to it changes nothing.
-    _write_marker(settings, _PENDING, {"appliedAt": _now().isoformat(), "previous": previous})
+    applied_at = _now()
+    confirm_by = applied_at + timedelta(seconds=settings.entrypoint_confirm_seconds)
+    _write_marker(
+        settings,
+        _PENDING,
+        {
+            "appliedAt": applied_at.isoformat(),
+            "confirmBy": confirm_by.isoformat(),
+            "previous": previous,
+        },
+    )
     with contextlib.suppress(FileNotFoundError):
         (state_dir(settings) / _REVERTED).unlink()
     path.parent.mkdir(parents=True, exist_ok=True)
     write_private(path, text)
-    return _now() + timedelta(seconds=settings.entrypoint_confirm_seconds)
+    return confirm_by
 
 
 def revert(settings: Any, reason: str) -> None:
