@@ -104,8 +104,10 @@ async def _apps_boot(manager: Any) -> None:
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings: Settings = app.state.settings
+    from . import logs as agent_logs
     from .recovery_guard import refuse_quarantined
 
+    agent_logs.install_access_log_filter()
     refuse_quarantined(settings.config_file)
     # This machine's FQDN, one of the names the Host allowlist answers to.
     # A reverse lookup that can wait on DNS, so off the loop and not

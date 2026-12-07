@@ -236,3 +236,101 @@ async def test_the_tee_stamps_the_file_and_publishes_the_line(tmp_path: Path) ->
     assert logs.parse(written).text == "loaded"
     assert logs.parse(written).time is not None
     assert got.source == "engine: q" and got.text == "loaded"
+
+
+# --- self-referential log-read access lines (agent#28) ---------------------------
+
+
+def test_logs_search_omits_uvicorn_access_lines_for_log_reads(
+    authed_client: TestClient, tmp_path: Path
+) -> None:
+    """agent#28: searching the log must never return uvicorn's own access-log
+    lines for GET /v1/logs* or proxied GET /api/proxy/<target>/v1/logs*."""
+    needle = "cx8-matches-nothing-1792598868047"
+    _write(
+        tmp_path / "agent.log",
+        [
+            logs.stamp(
+                f'INFO:     127.0.0.1:53923 - "GET /v1/logs?contains={needle}&tail=500 HTTP/1.1" 200 OK',
+                now=T0,
+            ),
+            logs.stamp(
+                f'INFO:     127.0.0.1:56088 - "GET /api/proxy/agent/v1/logs/stream?contains={needle} HTTP/1.1" 200 OK',
+                now=T0 + timedelta(seconds=1),
+            ),
+            logs.stamp(
+                f'INFO:     127.0.0.1:56089 - "GET /api/proxy/node:rig-2/v1/logs?contains={needle} HTTP/1.1" 200 OK',
+                now=T0 + timedelta(seconds=2),
+            ),
+            logs.stamp(
+                'INFO:     127.0.0.1:53923 - "POST /v1/logs HTTP/1.1" 204 No Content',
+                now=T0 + timedelta(seconds=3),
+            ),
+            logs.stamp(
+                'INFO:     127.0.0.1:53923 - "GET /v1/runtimes HTTP/1.1" 200 OK',
+                now=T0 + timedelta(seconds=4),
+            ),
+            logs.stamp("[engine: q] real-match-line", now=T0 + timedelta(seconds=5)),
+        ],
+    )
+    authed_client.app.state.log_dir = tmp_path  # type: ignore[attr-defined]
+
+    assert logs.read(tmp_path, contains=needle).lines == []
+    body = authed_client.get("/v1/logs", params={"contains": needle, "tail": 500}).json()
+    assert body["lines"] == []
+
+    all_texts = [line.text for line in logs.read(tmp_path).lines]
+    assert any("POST /v1/logs" in t for t in all_texts)
+    assert any("GET /v1/runtimes" in t for t in all_texts)
+    assert "real-match-line" in all_texts
+    assert all(needle not in t for t in all_texts)
+
+
+async def test_follower_skips_log_read_access_lines() -> None:
+    """agent#28: following /v1/logs/stream with contains= skips uvicorn access
+    lines for the log search itself."""
+    bus = logs.Bus()
+    response = await follow_logs(_request(bus), source=None, contains="needle")
+    frames = response.body_iterator
+    assert await anext(frames) == b": following\n\n"
+
+    bus.publish(
+        logs.stamp(
+            'INFO:     127.0.0.1:56088 - "GET /api/proxy/agent/v1/logs/stream?contains=needle HTTP/1.1" 200 OK',
+            now=T0,
+        )
+    )
+    bus.publish(logs.stamp("[engine: q] needle found", now=T0))
+    frame = await asyncio.wait_for(anext(frames), 2)
+    assert b"needle found" in frame
+    assert b"/v1/logs/stream" not in frame
+    await frames.aclose()  # type: ignore[attr-defined]
+
+
+def test_access_log_filter_drops_log_read_requests_and_keeps_others() -> None:
+    """agent#28: uvicorn.access filter suppresses GET /v1/logs* (direct and
+    proxied) while keeping POST /v1/logs and unrelated GET routes."""
+    logger = logging.getLogger("test-uvicorn-access-agent28")
+    logger.filters.clear()
+    logs.install_access_log_filter(logger)
+    logs.install_access_log_filter(logger)  # idempotent
+    assert len(logger.filters) == 1
+    filt = logger.filters[0]
+
+    def _rec(method: str, path: str) -> logging.LogRecord:
+        return logger.makeRecord(
+            logger.name,
+            logging.INFO,
+            __file__,
+            0,
+            '%s - "%s %s HTTP/%s" %d',
+            ("127.0.0.1:5000", method, path, "1.1", 200),
+            None,
+        )
+
+    assert filt.filter(_rec("GET", "/v1/logs?contains=foo&tail=500")) is False
+    assert filt.filter(_rec("GET", "/v1/logs/stream?contains=foo")) is False
+    assert filt.filter(_rec("GET", "/api/proxy/agent/v1/logs?contains=foo")) is False
+    assert filt.filter(_rec("GET", "/api/proxy/node:rig-2/v1/logs/stream?contains=foo")) is False
+    assert filt.filter(_rec("POST", "/v1/logs")) is True
+    assert filt.filter(_rec("GET", "/v1/runtimes")) is True
