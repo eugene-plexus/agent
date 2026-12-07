@@ -175,11 +175,13 @@ async def run_tool(
 
 
 async def _end_tool(process: asyncio.subprocess.Process) -> None:
-    """End a tool and every process under it, then reap it."""
+    """End a tool and every verified descendant under it, then reap it."""
     import psutil
 
+    from . import process_tree
+
     with contextlib.suppress(psutil.Error):
-        for child in psutil.Process(process.pid).children(recursive=True):
+        for child in process_tree.verified_descendants(psutil.Process(process.pid)):
             with contextlib.suppress(psutil.Error):
                 child.kill()
     with contextlib.suppress(ProcessLookupError):

@@ -357,10 +357,12 @@ def _written_at(path: Path) -> float | None:
 
 
 def _process_tree(pid: int) -> set[int]:
-    """`pid` and every process under it; empty when it has gone."""
+    """`pid` and every verified descendant under it; empty when it has gone."""
+    from . import process_tree
+
     try:
         root = psutil.Process(pid)
-        return {pid, *(child.pid for child in root.children(recursive=True))}
+        return {pid, *(child.pid for child in process_tree.verified_descendants(root))}
     except psutil.Error:
         return set()
 
