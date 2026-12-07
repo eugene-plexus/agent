@@ -94,10 +94,12 @@ def test_strata_on_a_small_card_says_it_will_be_slow() -> None:
 
 
 def test_the_table_has_a_row_per_file_on_the_list() -> None:
+    from eugene_plexus_agent.engines.strata_models import SUPPORTED_MODELS
+
     table = fit_table(int(93.6 * GIB), 32 * GIB)
     assert table.kind is FitModelKind.engine_table
     rows = {row.file: row for row in table.table or []}
-    assert len(rows) == 9
+    assert len(rows) == len(SUPPORTED_MODELS)
     assert rows[IQ2_FILE].supportedModel == "IQ2_XS"
     assert rows[IQ2_FILE].fit.verdict is FitVerdict.fits
     assert rows[IQ2_FILE].fit.ramBytes == 48 * GIB
