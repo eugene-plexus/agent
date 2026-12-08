@@ -383,8 +383,24 @@ class SdCppAdapter(EngineAdapter):
         return (*parts, *(entry.path for entry in spec.loras or []))
 
     def declaration_problem(self, spec: RuntimeSpec) -> str | None:
-        """A part with no file, refused by name before anything runs."""
+        """A part with no file, or a slot id that is not a part, refused by
+        name before anything runs.
+
+        A slot id becomes a flag (`slot_flag`), so it must be spelled as a
+        slot is (lower case, digits, `_`) and must not name a flag the launch
+        sets itself or a curated flag: a slot may only add a model file, never
+        move the listen address, the model folder or the memory limit."""
         for slot, path in (spec.slots or {}).items():
+            if not _SLOT_ID_RE.match(slot):
+                return (
+                    f"{slot!r} is not an image model part: a part's name is lower case "
+                    "letters, digits and _ (vae, t5xxl, clip_l, ...)"
+                )
+            if slot_flag(slot) in _RESERVED_FLAGS:
+                return (
+                    f"{slot!r} is not an image model part: {slot_flag(slot)} is a setting "
+                    "Eugene or the profile's flags control"
+                )
             if not str(path or "").strip():
                 return f"the {slot} part of this image model has no file; pick one"
         return None
@@ -667,6 +683,22 @@ _FLAG_CLI: dict[str, str] = {
     "samplingMethod": "--sampling-method",
 }
 _SWITCHES = frozenset({"offloadToCpu", "vaeTiling"})
+
+#: How a slot id is spelled (recipe slot ids), and the flags no slot may
+#: become: those `build_argv` sets itself, `--autodl` (downloads into the
+#: model folder) and every curated flag, which has its own field.
+_SLOT_ID_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+_RESERVED_FLAGS = frozenset(
+    {
+        "--listen-ip",
+        "--listen-port",
+        "--model-dir",
+        "--eager-load",
+        "--autodl",
+        "--api-key",
+        *_FLAG_CLI.values(),
+    }
+)
 
 
 def _flag_argv(flags: Mapping[str, object]) -> list[str]:

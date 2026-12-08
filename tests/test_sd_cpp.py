@@ -449,6 +449,18 @@ def test_a_missing_required_part_is_refused_by_name() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    "slot",
+    ["listen_ip", "model_dir", "autodl", "api_key", "max_vram", "Vae", "-m", "vae flag", ""],
+)
+def test_a_slot_id_never_becomes_a_flag_eugene_owns(slot: str) -> None:
+    spec = run_worker.runtime_spec(_MODEL, _PROFILE, start=False)
+    bad = spec.model_copy(update={"slots": {**(spec.slots or {}), slot: "/lib/x.safetensors"}})
+    problem = SdCppAdapter().declaration_problem(bad)
+    assert problem is not None and "is not an image model part" in problem
+    assert SdCppAdapter().declaration_problem(spec) is None
+
+
 def test_a_stack_of_two_loras_reaches_the_engine_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
     """The profile's stack rides to the companion driver, which sends it with
     each request, in order, with each weight and the path this node opens."""
