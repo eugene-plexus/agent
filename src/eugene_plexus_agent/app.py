@@ -388,6 +388,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         runtime_supervisor = app.state.runtime_supervisor
         owns_runtimes = False
     app.state.runtime_supervisor = runtime_supervisor
+    # Row 67a: a companion is handed the LoRA paths its engine opens on this node.
+    companions.set_local_path_resolver(runtime_supervisor.local_path)
     if owns_runtimes:
         from fastapi import HTTPException
 

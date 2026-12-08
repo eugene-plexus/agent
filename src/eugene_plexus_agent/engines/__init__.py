@@ -24,6 +24,7 @@ from .base import (
 from .kev import KevAdapter
 from .llama_cpp import LlamaCppAdapter
 from .mlx import MlxAdapter
+from .sd_cpp import SdCppAdapter
 from .strata import StrataAdapter
 from .vllm import VllmAdapter
 
@@ -52,6 +53,7 @@ for _kind, _factory in (
     (EngineKind.mlx, MlxAdapter),
     (EngineKind.kev, KevAdapter),
     (EngineKind.strata, StrataAdapter),
+    (EngineKind.sd_cpp, SdCppAdapter),
 ):
     register_engine(_kind, _factory)
 
@@ -83,6 +85,7 @@ __all__ = [
     "NotAnswering",
     "Readiness",
     "Ready",
+    "SdCppAdapter",
     "StrataAdapter",
     "VllmAdapter",
     "adapter_for",

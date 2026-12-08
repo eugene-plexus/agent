@@ -451,7 +451,11 @@ def _reserve(
     build, carried here rather than asked again so nothing is awaited
     between the start being scheduled and the promise being recorded.
     """
+    supervisor = _supervisor(request)
+    budget = supervisor.set_launch_budget if isinstance(supervisor, RuntimeSupervisor) else None
     if admission is None or not admission.requiredBytes:
+        if budget is not None:
+            budget(spec.name, None)
         return
     # What admission measured, which for a search model is what it will take.
     spec = launch_view(request, spec)
@@ -466,6 +470,9 @@ def _reserve(
         size_bytes=size,
         shares=admission_split(spec, admission, _ledger(request).entries(), size=size),
     )
+    if budget is not None:
+        # Row 67a: the plan hands it to the engine (`--max-vram` for sd.cpp).
+        budget(spec.name, size)
 
 
 def engine_places(spec: RuntimeSpec, get_config) -> bool:  # type: ignore[no-untyped-def]

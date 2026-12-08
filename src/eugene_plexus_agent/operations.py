@@ -302,6 +302,17 @@ _OPERATIONS_BY_ENGINE: dict[str, tuple[str, ...]] = {
     ),
     "kev": (),
     "strata": ("speedProjection", "gpus", "layerSplit"),
+    # Row 67a. The sampler is a name from sd.cpp's own list, a choice like vLLM's
+    # quantization; a value starting with "-" is refused for every text flag.
+    "sd_cpp": (
+        "maxVramGiB",
+        "offloadToCpu",
+        "vaeTiling",
+        "threads",
+        "steps",
+        "cfgScale",
+        "samplingMethod",
+    ),
 }
 OPERATIONS_FLAGS: frozenset[tuple[str, str]] = frozenset(
     (engine, key) for engine, keys in _OPERATIONS_BY_ENGINE.items() for key in keys
@@ -431,6 +442,25 @@ def refuse_owner_fields(
     before = (getattr(previous, "flags", None) or {}) if previous is not None else {}
     declared = _declared_flags(getattr(spec, "engine", None))
     model_moved = not kept("modelPath")
+    # Row 67a: an image model's parts and LoRAs are files the engine opens, so
+    # each lies inside a Library folder too, as `modelPath` does.
+    before_slots = (getattr(previous, "slots", None) or {}) if previous is not None else {}
+    for key, value in (getattr(spec, "slots", None) or {}).items():
+        if before_slots.get(key) == value:
+            continue
+        if not in_library(value):
+            raise refuse(f"slots.{key}", "a file outside the Library's folders")
+        model_moved = True
+    before_loras = {
+        getattr(entry, "path", None) for entry in (getattr(previous, "loras", None) or [])
+    }
+    for index, entry in enumerate(getattr(spec, "loras", None) or []):
+        path = getattr(entry, "path", None)
+        if path in before_loras:
+            continue
+        if not in_library(path):
+            raise refuse(f"loras[{index}]", "a file outside the Library's folders")
+        model_moved = True
     for key, value in flags.items():
         if value in (None, "") or before.get(key) == value:
             continue

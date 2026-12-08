@@ -92,8 +92,6 @@ from .engines.base import DiscoveredBinary, UntrustedBinaryError, with_engine_ve
 from .engines.container_images import ImageInstaller, ImagePlan, ImageStore
 from .engines.devices import DeviceSnapshot, DevicesReader, detect_devices
 from .engines.host import detect_host
-from .engines.llama_cpp import LlamaCppAdapter
-from .engines.llama_cpp import alternatives as llama_alternatives
 from .engines.vllm import VllmAdapter, container_long_flags
 from .library_folders import RulesProvider, effective_rules
 from .model_copies import resolve_local_path
@@ -255,6 +253,9 @@ class _RuntimePlanner:
         self.same_answer: bool | None = None
         """The effective setting from the last launch, never from a later profile edit."""
         self.chat_template: chat_templates.CapturedTemplate | None = None
+        self.launch_budget: Callable[[], int | None] | None = None
+        """Row 67a: what admission reserved for this launch, read when the plan
+        is made (`EngineAdapter.with_memory_budget`); None reserves nothing."""
 
     @property
     def name(self) -> str:
@@ -621,7 +622,24 @@ class _RuntimePlanner:
                     mapped_flags[key] = local
             if mapped_flags is not None:
                 spec = spec.model_copy(update={"flags": mapped_flags})
-        return spec
+        # Row 67a: an image model's parts and LoRAs are files too, opened where
+        # this node has them, as `modelPath` is.
+        if spec.slots:
+            slots = {
+                key: self._map_path(value, rules, settings) for key, value in spec.slots.items()
+            }
+            if slots != spec.slots:
+                self._log.info("%s: opening the model's parts as %s", spec.name, slots)
+                spec = spec.model_copy(update={"slots": slots})
+        if spec.loras:
+            loras = [
+                entry.model_copy(update={"path": self._map_path(entry.path, rules, settings)})
+                for entry in spec.loras
+            ]
+            if loras != spec.loras:
+                spec = spec.model_copy(update={"loras": loras})
+        budget = self.launch_budget() if self.launch_budget is not None else None
+        return self._adapter.with_memory_budget(spec, budget)
 
     def _copy_settings(self) -> model_copies.CopySettings:
         if self._get_config is None:
@@ -761,6 +779,9 @@ class RuntimeSupervisor:
         self._processes: dict[str, SupervisedProcess] = {}
         self._planners: dict[str, _RuntimePlanner] = {}
         self.device_memory = DeviceMemory()
+        #: Row 67a: what admission reserved for each launch it just admitted, by
+        #: runtime, read once by that launch's plan (`set_launch_budget`).
+        self._launch_budgets: dict[str, int] = {}
         self.launch_check: Callable[[RuntimeSpec], Awaitable[CardLaunch]] | None = None
         self.force_launches: set[str] = set()
         # Latest readiness per runtime. Held here rather than on the
@@ -897,12 +918,26 @@ class RuntimeSupervisor:
         )
         planner.before_start = self._check_cards
         planner.after_start = lambda launch: self.device_memory.record(spec, launch)
+        planner.launch_budget = lambda name=spec.name: self._launch_budgets.get(name)
         sp = SupervisedProcess(planner, self._log, stop_on_startup_crash=True)
         self._planners[spec.name] = planner
         self._processes[spec.name] = sp
         self._stop_reasons.pop(spec.name, None)
         self._forget_stop(spec.name)
         sp.start()
+
+    def set_launch_budget(self, name: str, reserved_bytes: int | None) -> None:
+        """Row 67a: what admission reserved for the launch of `name` it just
+        admitted; the plan hands it to the adapter (`with_memory_budget`)."""
+        if reserved_bytes is None or reserved_bytes <= 0:
+            self._launch_budgets.pop(name, None)
+        else:
+            self._launch_budgets[name] = reserved_bytes
+
+    def local_path(self, path: str) -> str:
+        """`path`, as the library spells it, as this node opens it: its
+        `pathMappings`, the Library folders' mounts, its own current copy."""
+        return str(resolve_local_path(path, self._rules(), self.copy_settings()).path)
 
     async def _check_cards(self, spec: RuntimeSpec) -> CardLaunch:
         if self.launch_check is not None:
@@ -1476,6 +1511,9 @@ class RuntimeSupervisor:
             env=effective.env,
             workingDirectory=spec.workingDirectory,
             binary=spec.binary,
+            # Row 67a: an image model's parts and LoRA stack, as declared.
+            slots=spec.slots,
+            loras=spec.loras,
             # Recorded by whoever declared it, reported, never read.
             profile=spec.profile,
             # Derived from the declaration: `autoDriver` means the agent
@@ -2369,7 +2407,7 @@ def plan_for(
                 "install with variant container."
             )
         return Unavailable(reason=reason)
-    if not isinstance(adapter, LlamaCppAdapter):
+    if adapter is None or adapter.releases is None:
         return Unavailable(
             reason=f"engine {kind.value!r} has no managed-install support in this build"
         )
@@ -2379,20 +2417,7 @@ def plan_for(
         # 2026-09-15 is not always the newest build with assets: a release
         # mid-upload has some and not ours.
         return adapter.plan_latest(detected, variant=variant)
-    listed = adapter.releases.list_releases()
-    if not listed:
-        # Not "that build is not recent": nothing is listed at all, and
-        # the reason is the one the empty list carries.
-        return Unavailable(reason=adapter.no_release_list_reason())
-    release = next((r for r in listed if r.version == version), None)
-    if release is None:
-        return Unavailable(
-            reason=(
-                f"build {version!r} is not among the recent releases of "
-                f"{adapter.binary_name}; only recent builds can be installed"
-            )
-        )
-    return adapter.plan_acquisition(detected, release, variant=variant)
+    return adapter.plan_build(detected, version, variant=variant)
 
 
 #: Row 42: the install variant that pulls vLLM's container image.
@@ -2482,12 +2507,12 @@ def _acquisition_for(kind: EngineKind, host: HostAccelerator) -> EngineAcquisiti
 
     latest: Release | None = None
     checked_at: datetime | None = None
-    # Inline isinstance rather than a hoisted flag: mypy narrows on the
-    # former and not the latter, and `latest_release` lives on the
-    # llama.cpp adapter, not the base one.
-    if isinstance(adapter, LlamaCppAdapter):
+    # Row 67a: every engine installed from release assets, by its adapter's
+    # hook (`EngineAdapter.releases`), never a dispatch on one adapter.
+    releases = adapter.releases if adapter is not None else None
+    if adapter is not None and releases is not None:
         latest = adapter.latest_release()
-        checked_at = adapter.releases.checked_at
+        checked_at = releases.checked_at
     plan = plan_for(kind, host=detected)
 
     if isinstance(plan, Unavailable):
@@ -2505,14 +2530,21 @@ def _acquisition_for(kind: EngineKind, host: HostAccelerator) -> EngineAcquisiti
     # then be refused.
     planned = (
         next((r for r in adapter.builds() if r.version == plan.version), latest)
-        if isinstance(adapter, LlamaCppAdapter)
+        if adapter is not None and releases is not None
         else None
     )
     return EngineAcquisition(
         policy=Policy.managed,
         installable=True,
         variant=plan.variant,
-        alternatives=llama_alternatives(detected, planned) if planned is not None else [],
+        # Row 67a: a note beside an offer (stable-diffusion.cpp on Linux with
+        # NVIDIA gets Vulkan); `reason` carries it, as it carries a refusal.
+        reason=adapter.acquisition_note(detected, plan)
+        if adapter is not None and isinstance(plan, AcquisitionPlan)
+        else None,
+        alternatives=adapter.alternatives(detected, planned)
+        if adapter is not None and planned is not None
+        else [],
         detected=detected,
         latestVersion=latest.version if latest else plan.version,
         latestPublishedAt=latest.published_at if latest else None,
@@ -2726,9 +2758,21 @@ def validate_spec(spec: RuntimeSpec, get_config: ConfigGetter | None = None) -> 
         )
     mode = RuntimeMode(spec.mode) if spec.mode else RuntimeMode.auto
     if not adapter.accepts_mode(mode):
+        if mode is RuntimeMode.image or adapter.accepts_mode(RuntimeMode.image):
+            # Row 67a: images are one engine's, and that engine makes nothing else.
+            return (
+                f"{spec.engine.value} cannot start a model as {mode.value!r}: only "
+                f"stable-diffusion.cpp (sd_cpp) makes images, and it makes nothing else. "
+                f"Use mode auto."
+            )
         return (
             f"{spec.engine.value} cannot start a model as {mode.value!r}: only llama.cpp starts "
             f"a model as a search model (an embedding or reranking model). Use mode auto or chat."
+        )
+    if (spec.slots or spec.loras) and not adapter.accepts_mode(RuntimeMode.image):
+        return (
+            f"{spec.engine.value} starts no image model, so it takes no image parts (slots) or "
+            f"LoRA stack (loras). Use engine sd_cpp."
         )
     if spec.flags:
         unknown = adapter.validate_flags(spec.flags)

@@ -35,6 +35,7 @@ component that merely *shares the name* — an operator's hand-made
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -95,6 +96,10 @@ MANAGED_KEYS = (
     # CB4: set from the runtime's `slotPinning` flag, with the engine's
     # `--no-cache-idle-slots`; never one without the other.
     "slotPinning",
+    # Row 67a: an image engine's companion makes images, with the runtime's
+    # LoRA stack (`<weight> <path>`, paths as this node opens them).
+    "imageModel",
+    "imageLoras",
 )
 
 #: Handed to every companion at spawn, naming `MANAGED_KEYS`, so the driver
@@ -109,7 +114,7 @@ def _companion_env() -> dict[str, str]:
     return {MANAGED_KEYS_ENV: ",".join(MANAGED_KEYS)}
 
 
-"""The six fields the agent owns in a companion's config file.
+"""The fields the agent owns in a companion's config file.
 
 **Everything else in that document belongs to the operator** (R2.5).
 The driver's own `PATCH /v1/config` writes into the same file -- that is
@@ -143,6 +148,8 @@ def render_config(
         # anyway for the same clearing rule as upstreamModelId.
         "decisionMaxConcurrent": None,
         "slotPinning": None,
+        "imageModel": None,
+        "imageLoras": None,
     }
     for key, value in (overrides or {}).items():
         if key not in MANAGED_KEYS:
@@ -231,13 +238,34 @@ def resolved_alias(spec: RuntimeSpec) -> str:
     return spec.modelAlias or default_model_alias(spec.modelPath)
 
 
+#: Row 67a: how this node opens a Library path (its pathMappings, the Library
+#: folders' mounts, its own copy), set at startup from the runtime supervisor.
+#: A LoRA reaches the engine through the companion, per request, so the
+#: companion is handed paths the engine can open. None: paths as declared.
+_local_path: Callable[[str], str] | None = None
+
+
+def set_local_path_resolver(resolve: Callable[[str], str] | None) -> None:
+    global _local_path
+    _local_path = resolve
+
+
+def _with_local_paths(spec: RuntimeSpec) -> RuntimeSpec:
+    if _local_path is None or not spec.loras:
+        return spec
+    resolve = _local_path
+    loras = [entry.model_copy(update={"path": resolve(entry.path)}) for entry in spec.loras]
+    return spec.model_copy(update={"loras": loras})
+
+
 def companion_overrides(spec: RuntimeSpec) -> dict[str, Any]:
     """The engine's own managed-key overrides — Kev's decision provider
-    and concurrency ceiling; nothing for the chat engines."""
+    and concurrency ceiling, an image engine's LoRA stack; nothing for the
+    chat engines."""
     adapter = adapter_for(spec.engine)
     if adapter is None:
         return {}
-    return dict(adapter.companion_overrides(spec))
+    return dict(adapter.companion_overrides(_with_local_paths(spec)))
 
 
 def upstream_model_id(spec: RuntimeSpec) -> str | None:

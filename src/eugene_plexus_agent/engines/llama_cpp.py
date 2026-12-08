@@ -57,6 +57,7 @@ from .acquisition import (
     Unavailable,
 )
 from .base import (
+    FALLBACK_BUILDS,
     DiscoveredBinary,
     EngineAdapter,
     Loading,
@@ -73,7 +74,7 @@ log = logging.getLogger(__name__)
 
 # The alias helper moved to `base` when a second engine needed it; kept
 # importable from here so existing callers and tests do not have to move.
-__all__ = ["LlamaCppAdapter", "default_model_alias"]
+__all__ = ["FALLBACK_BUILDS", "LlamaCppAdapter", "default_model_alias"]
 
 #: How the start-up line names what a model was started as.
 _TASK_WORDS = {
@@ -142,15 +143,7 @@ _ROCM_VARIANT_RE = re.compile(
     r"^(?P<platform>win|ubuntu)-rocm-(?P<major>\d+)\.(?P<minor>\d+)-(?P<arch>x64|arm64)$"
 )
 
-# How many builds back `plan_latest` looks for one that carries this host's
-# assets: about a day of upstream's cadence, so an upload still in progress
-# (under an hour) and a CI job failing one variant for a day both still find
-# the last build that has it. A host that finds nothing in a day is told the
-# newest build's own reason. **Measured 2026-10-03: 20.9 builds a day** (the
-# newest hundred spanned 114.9 hours; whole days of 18, 27, 19 and 19). It
-# was 8 when upstream published "several a day", which is about nine hours
-# now. Re-measure if upstream's cadence changes again.
-FALLBACK_BUILDS = 24
+# `FALLBACK_BUILDS` (how far back `plan_latest` looks) lives in `base` since row 67a.
 
 
 class LlamaCppAdapter(EngineAdapter):
@@ -298,64 +291,6 @@ class LlamaCppAdapter(EngineAdapter):
             f"right now. Try again in an hour. {fallback}"
         )
 
-    def plan_latest(
-        self, host: HostAccelerator, *, force: bool = False, variant: str | None = None
-    ) -> AcquisitionPlan | Unavailable:
-        """The newest build this host can actually be given.
-
-        Plans against the newest build first and, when the only obstacle
-        is an asset that build does not (yet) carry, steps back to the next
-        older one — at most `FALLBACK_BUILDS` deep, which is about a day of
-        upstream's cadence.
-
-        Found live 2026-09-15, forty minutes after the 13.3→13.4 finding:
-        upstream published `b10991` at 23:42Z and its CI had uploaded
-        **five of thirty-three** assets when the acceptance run asked —
-        the `cudart` for 12.4 and no server build at all — so "the newest
-        build with assets" was b10991 and every host in the install read
-        *"not installable"* for as long as the upload took. A release is
-        complete for a host only when it carries that host's assets; a
-        count of assets says nothing about which. The b10930/b10931
-        rule above was the same trap one notch cruder.
-
-        A refusal that is about the **host** (Linux with NVIDIA, a driver
-        with no CUDA version) is returned from the newest build at once:
-        no older build changes what the host is. When every build in reach
-        is missing the asset, the newest build's own reason is returned,
-        extended with how far back was looked.
-        """
-        builds = self.builds(force=force)
-        if not builds:
-            return Unavailable(reason=self.no_release_list_reason())
-        first: Unavailable | None = None
-        for release in builds[:FALLBACK_BUILDS]:
-            plan = self.plan_acquisition(host, release, variant=variant)
-            if isinstance(plan, AcquisitionPlan):
-                if release is not builds[0]:
-                    log.info(
-                        "llama.cpp: release %s has no %r asset yet (%d asset(s) up; "
-                        "upstream's CI may still be uploading); using %s, the newest "
-                        "build that has one",
-                        builds[0].version,
-                        plan.variant,
-                        len(builds[0].assets),
-                        release.version,
-                    )
-                return plan
-            if not plan.release_bound:
-                return plan
-            first = first or plan
-        assert first is not None
-        looked = min(len(builds), FALLBACK_BUILDS)
-        return Unavailable(
-            reason=(
-                f"{first.reason} None of the {looked - 1} build(s) before it has one either."
-                if looked > 1
-                else first.reason
-            ),
-            release_bound=True,
-        )
-
     def plan_acquisition(
         self, host: HostAccelerator, release: Release, *, variant: str | None = None
     ) -> AcquisitionPlan | Unavailable:
@@ -402,6 +337,10 @@ class LlamaCppAdapter(EngineAdapter):
             # archive put it: `libggml-cuda.so` looks for it by `$ORIGIN`.
             runtimes=frozenset(a.name for a in assets if _CUDART_RE.match(a.name)),
         )
+
+    def alternatives(self, host: HostAccelerator, release: Release) -> list[str]:
+        """Every server build `release` publishes for this OS and CPU."""
+        return alternatives(host, release)
 
     # --- diagnosing -------------------------------------------------------
 
@@ -775,8 +714,9 @@ class LlamaCppAdapter(EngineAdapter):
         )
 
     def accepts_mode(self, mode: RuntimeMode) -> bool:
-        """llama.cpp is the one engine that starts a model as a search model."""
-        return True
+        """llama.cpp is the one engine that starts a model as a search model;
+        an image model is stable-diffusion.cpp's (row 67a)."""
+        return mode is not RuntimeMode.image
 
     def search_flags(self, argv: list[str], env: dict[str, str] | None) -> tuple[bool, bool] | None:
         """`(embeddings, reranking)` for the command line this runtime was started with."""

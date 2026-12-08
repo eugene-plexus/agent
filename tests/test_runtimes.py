@@ -52,7 +52,14 @@ def test_engines_lists_every_adapter_with_its_flag_schema(authed_client: TestCli
     response = authed_client.get("/v1/engines")
     assert response.status_code == 200
     engines = response.json()["engines"]
-    assert [e["engine"] for e in engines] == ["llama_cpp", "vllm", "mlx", "kev", "strata"]
+    assert [e["engine"] for e in engines] == [
+        "llama_cpp",
+        "vllm",
+        "mlx",
+        "kev",
+        "strata",
+        "sd_cpp",
+    ]
 
     for engine in engines:
         assert engine["flagSchema"]["component"] == f"engine:{engine['engine']}"

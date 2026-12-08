@@ -1000,6 +1000,17 @@ class EngineKind(StrEnum):
     posture Eugene wants: the gateway is the authenticated front
     door.
 
+    `sd_cpp` ("stable-diffusion.cpp", row 67a) drives upstream
+    `sd-server` and loads image models: a GGUF or a single-file
+    safetensors whose task is `image_generation`, with its companion
+    files (VAE, text encoders) named one by one on the command line
+    (`RuntimeSpec.slots`) and LoRAs applied per request
+    (`RuntimeSpec.loras`). Like vLLM it loads before it binds its
+    port, so alive-and-refusing is `loading`. It runs one generation
+    at a time. Eugene never points it at a Library folder to scan
+    (`--model-dir`) and never lets it download (`--autodl`): the
+    Library is the home of every model file.
+
     `llama_cpp` drives upstream `llama-server` and loads GGUF.
     `vllm` drives upstream `vllm serve` and loads safetensors.
     `mlx` drives upstream `mlx_lm.server` and loads MLX-format
@@ -1039,6 +1050,7 @@ class EngineKind(StrEnum):
     mlx = 'mlx'
     kev = 'kev'
     strata = 'strata'
+    sd_cpp = 'sd_cpp'
 
 
 class ModelFormat(StrEnum):
@@ -1091,6 +1103,47 @@ class ModelFormat(StrEnum):
     safetensors = 'safetensors'
     kev_checkpoint = 'kev_checkpoint'
     prepared = 'prepared'
+
+
+class ModelTask(StrEnum):
+    """
+    What a model does, for eligibility (row 67a). A model meets an
+    engine's requirement only when the tasks agree, so vLLM does not
+    claim a diffusion safetensors and llama.cpp does not claim a
+    diffusion GGUF. Absent means `text`, on a model, a candidate and a
+    requirement alike, so every model and engine from before row 67a
+    keeps its answer. Room is left for `text_to_speech` and
+    `speech_to_text` (row 67b).
+
+    * `text` — a language model: chat, completion, embeddings,
+      reranking, decisions.
+    * `image_generation` — a diffusion model that makes images from a
+      prompt (and edits them, where its engine says so).
+
+    """
+
+    text = 'text'
+    image_generation = 'image_generation'
+
+
+class LoraStackEntry(BaseModel):
+    """
+    One LoRA in an ordered stack (row 67a, Troy 2026-12-08: several at
+    once, each with its own weight). The same shape on a profile
+    (`ModelProfileSpec.loras`) and a runtime (`RuntimeSpec.loras`), so
+    composing one into the other is a copy.
+
+    """
+
+    path: str = Field(
+        ...,
+        description='The LoRA file, as the library spells it (`LibraryModel.path` of\nan item whose `kind` is `lora`). A node resolves it to its own\nspelling at every spawn.\n',
+        min_length=1,
+    )
+    weight: float | None = Field(
+        1.0,
+        description='How strongly it applies, as the engine takes it: 1.0 is full\nstrength, 0 is none, and a negative weight is allowed.\n',
+    )
 
 
 class MlxQuantizationRule(StrEnum):
@@ -1385,6 +1438,10 @@ class EligibilityCandidate(BaseModel):
         description="The caller's handle for it, echoed as `ModelEligibility.modelId`.\nOpaque; unique within one request.\n",
     )
     format: ModelFormat
+    task: ModelTask | None = Field(
+        None,
+        description='What the model does (row 67a). Absent: `text`, as on a library\nmodel.\n',
+    )
     architecture: str | None = Field(
         None,
         description="GGUF's `general.architecture`, as the hub read it from the\nrepo's GGUF, or a safetensors folder's `architectures[0]`, from\nits remote `config.json`.\n",
@@ -1475,12 +1532,24 @@ class FitModelKind(StrEnum):
     * `engine_table`: the engine's own table of what each model it runs
       needs, applied to this node by its adapter (`EngineFitModel.table`):
       Strata's setup's RAM figures and its low-RAM and RAM-budget modes.
+    * `image` (stable-diffusion.cpp, row 67a): the diffusion weights,
+      every companion file the model loads (VAE, text encoders, as
+      `LibraryModel.sizeBytes` sums them), a compute term that grows
+      with width x height x batch, and an overhead allowance, against
+      the cards' free memory. The constants are estimates, named in
+      the library and marked `approximate`, until a GPU measurement
+      replaces them. No context: `FitQuestion.contextLength` is
+      ignored and `EngineFit.contextLength` absent. A wrong estimate
+      does not become an out-of-memory failure, because the agent
+      starts the engine with a memory budget (`--max-vram`) and the
+      engine moves what does not fit to system memory.
 
     """
 
     spill = 'spill'
     reserved_share = 'reserved_share'
     engine_table = 'engine_table'
+    image = 'image'
 
 
 class FitQuestion(BaseModel):
@@ -1513,6 +1582,19 @@ class FitQuestion(BaseModel):
     unifiedMemory: bool | None = Field(
         None,
         description='One pool shared with system memory (`MemoryBudget.unifiedMemory`).',
+    )
+    width: int | None = Field(
+        None,
+        description='`image` fit only: the image width in pixels. Absent: 1024.',
+        ge=1,
+    )
+    height: int | None = Field(
+        None,
+        description='`image` fit only: the image height in pixels. Absent: 1024.',
+        ge=1,
+    )
+    batch: int | None = Field(
+        None, description='`image` fit only: images made at once. Absent: 1.', ge=1
     )
 
 
@@ -4288,6 +4370,11 @@ class RuntimeMode(StrEnum):
       refuses a longer input. `extraArgs` still come last.
     * `reranking` — llama.cpp gets `--reranking` (it sets the
       pooling itself) and the same four defaults.
+    * `image` — an image model (row 67a), started by `sd_cpp`. Its
+      companion driver lists the `image` surface and nothing else, so
+      the gateway's image doors route to it. An `sd_cpp` runtime is
+      `image` whatever it declares (`auto` resolves to it); no other
+      engine accepts it.
 
     **Measured on b10948 and b11552 (2026-10-11):** a model started
     without these flags answers neither `POST /v1/embeddings` (501)
@@ -4303,6 +4390,7 @@ class RuntimeMode(StrEnum):
     chat = 'chat'
     embedding = 'embedding'
     reranking = 'reranking'
+    image = 'image'
 
 
 class LastDevice(RootModel[str]):
@@ -6131,6 +6219,10 @@ class ModelRequirement(BaseModel):
     """
 
     format: ModelFormat
+    task: ModelTask | None = Field(
+        None,
+        description="The model's task must be this one (row 67a). Unlike the other\nfields, absent means `text`, not any: an engine from before\nimage models loads language models only, and must not claim a\ndiffusion file of a format it reads.\n",
+    )
     architectures: list[str] | None = Field(
         None,
         description="The model's `architecture` must be one of these: GGUF's\n`general.architecture`, or a safetensors folder's\n`architectures[0]`. Absent means any. Can be long: llama.cpp\ndeclares every architecture its installed build knows.\n",
@@ -6930,7 +7022,7 @@ class EngineAcquisition(BaseModel):
     )
     reason: str | None = Field(
         None,
-        description='Why not, when `installable: false`. Written for the operator,\nnaming the way forward - build from source, use a container,\nor point `binary` at an existing build. For a\n`policy: manual` engine the way forward is an install the\noperator performs, and `manualInstall` carries the command\nitself.\n',
+        description='Why not, when `installable: false`. Written for the operator,\nnaming the way forward - build from source, use a container,\nor point `binary` at an existing build. For a\n`policy: manual` engine the way forward is an install the\noperator performs, and `manualInstall` carries the command\nitself.\n\nWhen `installable: true`, a note about the build offered, or\nabsent (row 67a): stable-diffusion.cpp publishes no CUDA build\nfor Linux, so an NVIDIA card there is offered the Vulkan build,\nand this says so beside the offer.\n',
     )
     manualInstall: ManualInstall | None = Field(
         None,
@@ -7145,6 +7237,15 @@ class RuntimeSpec(BaseModel):
     binary: str | None = Field(
         None,
         description='Override the binary for this one runtime, ignoring whatever\nthe adapter discovered. For running one model on a custom\nbuild without disturbing the rest of the install.\n',
+    )
+    slots: dict[str, str] | None = Field(
+        None,
+        description="`sd_cpp` only (row 67a): the file for each part of the image\nmodel, by the engine's slot id, as the library spells it. The\nagent resolves each to this node's spelling at every spawn, as\nit does `modelPath`, and passes it with the engine's own flag\nfor that slot (`--vae`, `--llm`, `--t5xxl`, ...). `modelPath` is\nthe diffusion network (`--diffusion-model`) or a whole\ncheckpoint or diffusers folder (`-m`): a `diffusion_model` or\n`model` entry here says which (the library's automatic slots\ncarry one), its path is ignored, and without either the\nfile's own tensor names decide. Composed from the library\nmodel's automatic slots and the profile's choices;\n`extraArgs` still win, last.\n",
+        min_length=1,
+    )
+    loras: list[LoraStackEntry] | None = Field(
+        None,
+        description="`sd_cpp` only (row 67a): the LoRAs applied to every image this\nruntime makes, in order, each with its weight. Resolved to this\nnode's spelling at every spawn and handed to the companion\ndriver, which sends them with each request. Changing them\nrestarts nothing in the engine: they apply per request.\n",
     )
     profile: RuntimeProfile | None = None
 
@@ -8335,6 +8436,8 @@ class Runtime(BaseModel):
     env: dict[str, str] | None = None
     workingDirectory: str | None = None
     binary: str | None = None
+    slots: dict[str, str] | None = Field(None, min_length=1)
+    loras: list[LoraStackEntry] | None = None
     profile: RuntimeProfile | None = None
     driver: str | None = Field(
         None,

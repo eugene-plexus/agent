@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import abc
 import itertools
+import logging
 import shutil
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -52,11 +53,31 @@ from .._generated.models import (
 )
 from .._http import shared_internal_client
 from ..preparation import PreparationError, Recipe
-from .acquisition import ManagedStore, engine_root
+from .acquisition import (
+    AcquisitionPlan,
+    GitHubReleases,
+    ManagedStore,
+    Release,
+    Unavailable,
+    engine_root,
+)
 from .devices import DevicesReader
 
 if TYPE_CHECKING:
     from ..exec_trust import Verdict
+
+log = logging.getLogger(__name__)
+
+# How many builds back `plan_latest` looks for one that carries this host's
+# assets: about a day of upstream's cadence, so an upload still in progress
+# (under an hour) and a CI job failing one variant for a day both still find
+# the last build that has it. A host that finds nothing in a day is told the
+# newest build's own reason. **Measured 2026-10-03 on llama.cpp: 20.9 builds
+# a day** (the newest hundred spanned 114.9 hours). It was 8 when upstream
+# published "several a day", which is about nine hours now. stable-diffusion.cpp
+# publishes one to three a day (2026-12-08), so the same depth is about a week
+# there. Re-measure if a cadence changes again.
+FALLBACK_BUILDS = 24
 
 
 def probe_client() -> httpx.AsyncClient:
@@ -520,7 +541,143 @@ class EngineAdapter(abc.ABC):
         """
         return None
 
+    # --- acquisition from upstream's releases ------------------------------
+    #
+    # Row 67a: the hook that replaced `runtimes.py`'s hand dispatch on the
+    # llama.cpp adapter. An engine Eugene installs from release assets sets
+    # `releases` and answers `builds` and `plan_acquisition`; everything else
+    # here (the newest build that carries this host's asset, a pinned build,
+    # the expert's menu) is the same for every such engine.
+
+    #: Where this engine's builds are published, or None for an engine this
+    #: build does not install from release assets.
+    releases: GitHubReleases | None = None
+
+    def builds(self, *, force: bool = False) -> list[Release]:
+        """Upstream's builds that carry any asset, newest first."""
+        return []
+
+    def latest_release(self, *, force: bool = False) -> Release | None:
+        """The newest build that carries any asset: what `latestVersion`
+        reports. Not necessarily the one an install fetches: that is the
+        newest build that carries **this host's** assets, `plan_latest`."""
+        builds = self.builds(force=force)
+        return builds[0] if builds else None
+
+    def no_release_list_reason(self) -> str:
+        """Why there is no build to offer, when the list itself came back
+        empty: GitHub never answered (and what happened instead), or it
+        answered and no build it listed carries a download."""
+        name = self.binary_name
+        fallback = f"Or set `binary` on the runtime to a {name} you already have."
+        failure = self.releases.last_failure if self.releases is not None else None
+        if failure is not None:
+            return (
+                f"could not get the list of {name} builds from GitHub: "
+                f"{failure.sentence()} {fallback}"
+            )
+        return (
+            f"GitHub's list of {name} builds has no build with downloads in it "
+            f"right now. Try again in an hour. {fallback}"
+        )
+
+    def plan_acquisition(
+        self, host: HostAccelerator, release: Release, *, variant: str | None = None
+    ) -> AcquisitionPlan | Unavailable:
+        """Which assets to fetch for this host from ONE release, or why not.
+
+        A refusal derived from this release's assets is `release_bound`, so
+        `plan_latest` looks at the build before it; one about the host is not.
+        """
+        return Unavailable(
+            reason=f"engine {self.kind.value!r} has no managed-install support in this build"
+        )
+
+    def alternatives(self, host: HostAccelerator, release: Release) -> list[str]:
+        """Every build `release` publishes for this OS and CPU: the expert's
+        menu (`EngineInstallRequest.variant`), read off the release."""
+        return []
+
+    def plan_latest(
+        self, host: HostAccelerator, *, force: bool = False, variant: str | None = None
+    ) -> AcquisitionPlan | Unavailable:
+        """The newest build this host can actually be given.
+
+        Plans against the newest build first and, when the only obstacle is
+        an asset that build does not (yet) carry, steps back to the next
+        older one, at most `FALLBACK_BUILDS` deep. Found live on llama.cpp
+        2026-09-15: a release mid-upload carried five of thirty-three assets,
+        and "the newest build with assets" refused every host for as long as
+        the upload took. A refusal about the **host** is returned from the
+        newest build at once: no older build changes what the host is.
+        """
+        builds = self.builds(force=force)
+        if not builds:
+            return Unavailable(reason=self.no_release_list_reason())
+        first: Unavailable | None = None
+        for release in builds[:FALLBACK_BUILDS]:
+            plan = self.plan_acquisition(host, release, variant=variant)
+            if isinstance(plan, AcquisitionPlan):
+                if release is not builds[0]:
+                    log.info(
+                        "%s: release %s has no %r asset yet (%d asset(s) up; upstream's CI "
+                        "may still be uploading); using %s, the newest build that has one",
+                        self.kind.value,
+                        builds[0].version,
+                        plan.variant,
+                        len(builds[0].assets),
+                        release.version,
+                    )
+                return plan
+            if not plan.release_bound:
+                return plan
+            first = first or plan
+        assert first is not None
+        looked = min(len(builds), FALLBACK_BUILDS)
+        return Unavailable(
+            reason=(
+                f"{first.reason} None of the {looked - 1} build(s) before it has one either."
+                if looked > 1
+                else first.reason
+            ),
+            release_bound=True,
+        )
+
+    def plan_build(
+        self, host: HostAccelerator, version: str, *, variant: str | None = None
+    ) -> AcquisitionPlan | Unavailable:
+        """The assets of the build the expert pinned, or why not."""
+        if self.releases is None:
+            return self.plan_acquisition(host, Release(version, None, ()), variant=variant)
+        listed = self.releases.list_releases()
+        if not listed:
+            # Not "that build is not recent": nothing is listed at all, and
+            # the reason is the one the empty list carries.
+            return Unavailable(reason=self.no_release_list_reason())
+        release = next((r for r in listed if r.version == version), None)
+        if release is None:
+            return Unavailable(
+                reason=(
+                    f"build {version!r} is not among the recent releases of "
+                    f"{self.binary_name}; only recent builds can be installed"
+                )
+            )
+        return self.plan_acquisition(host, release, variant=variant)
+
+    def acquisition_note(self, host: HostAccelerator, plan: AcquisitionPlan) -> str | None:
+        """What the engine panel should say about the build chosen for this
+        host, beside offering it: stable-diffusion.cpp on Linux with NVIDIA
+        gets Vulkan, because upstream publishes no CUDA build there."""
+        return None
+
     # --- launching --------------------------------------------------------
+
+    def with_memory_budget(self, spec: RuntimeSpec, reserved_bytes: int | None) -> RuntimeSpec:
+        """The spec this launch starts with, given what admission reserved for
+        it (`reserved_bytes`, None when nothing was reserved). Row 67a:
+        stable-diffusion.cpp is told the reservation as `--max-vram` so it
+        offloads instead of failing; every other engine ignores it."""
+        return spec
 
     @abc.abstractmethod
     def build_argv(self, spec: RuntimeSpec, binary: DiscoveredBinary, port: int) -> list[str]:

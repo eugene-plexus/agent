@@ -498,3 +498,47 @@ def _read_drafting_facts(path: Path) -> DraftingFacts | None:
         block_size=scalars.get(f"{architecture}.block_size", 16),
         markov_head=markov_head,
     )
+
+
+# --- what an image model's file holds (row 67a) ---------------------------------
+
+
+def tensor_names(path: Path | str, *, limit: int = 1 << 20) -> list[str] | None:
+    """Every tensor name in a GGUF's table, or None when it cannot be read.
+
+    For stable-diffusion.cpp, whose files carry no key that says whether they
+    hold a whole checkpoint (VAE and text encoders inside) or the diffusion
+    network alone: the tensor names say (`first_stage_model.` is a bundled VAE).
+    Never reads tensor data.
+    """
+    names: list[str] = []
+    try:
+        with Path(path).open("rb", buffering=1 << 20) as stream:
+            if stream.read(4) != MAGIC:
+                return None
+            version = struct.unpack("<I", stream.read(4))[0]
+            if version < 2:
+                return None
+            tensors = _u64(stream)
+            keys = _u64(stream)
+            if keys > _MAX_KEYS or tensors > limit:
+                return None
+            for _ in range(keys):
+                size = _u64(stream)
+                if size > _MAX_KEY_BYTES:
+                    return None
+                stream.seek(size, 1)
+                kind = struct.unpack("<I", stream.read(4))[0]
+                _skip(stream, kind)
+            for _ in range(tensors):
+                size = _u64(stream)
+                if size > _MAX_KEY_BYTES:
+                    return None
+                names.append(stream.read(size).decode("utf-8", errors="replace"))
+                dims = struct.unpack("<I", stream.read(4))[0]
+                if not 1 <= dims <= 8:
+                    return None
+                stream.seek(dims * 8 + 4 + 8, 1)  # dimensions, type, offset; no weights
+    except (OSError, ValueError, struct.error, OverflowError, MemoryError):
+        return None
+    return names

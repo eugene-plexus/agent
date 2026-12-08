@@ -62,6 +62,7 @@ def runtime_spec(model: dict[str, Any], profile: dict[str, Any], *, start: bool)
         # A model from an Ollama store (CX9) is a hash-named blob: the file's own name
         # would be served as the model id. It is served under the name Ollama calls it.
         fields["modelAlias"] = model["name"]
+    fields.update(image_parts(model, profile))
     return RuntimeSpec.model_validate(
         {
             "name": (base + suffix)[:60].rstrip("-"),
@@ -78,6 +79,45 @@ def runtime_spec(model: dict[str, Any], profile: dict[str, Any], *, start: bool)
             "profile": {"id": profile["id"], "name": profile["name"]},
         }
     )
+
+
+def image_parts(model: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    """An image model's parts and LoRA stack for its runtime (row 67a): the
+    library's automatic choice for each slot, then the profile's own choices
+    over it, and the profile's LoRAs in order. Nothing for a language model."""
+    automatic = {
+        str(slot["id"]): str(slot["path"])
+        for slot in (model.get("image") or {}).get("slots") or []
+        if isinstance(slot, dict) and slot.get("id") and slot.get("path")
+    }
+    chosen = {str(k): str(v) for k, v in (profile.get("slots") or {}).items() if v}
+    composed = {**automatic, **chosen}
+    for part in (model.get("image") or {}).get("missing") or []:
+        if not _filled(str(part), composed):
+            raise ValueError(
+                f"{model.get('name') or 'This model'} needs a {_PART_WORDS.get(part, part)} "
+                "before it can run: pick one on its page or in this settings profile"
+            )
+    out: dict[str, Any] = {}
+    if composed:
+        out["slots"] = composed
+    if profile.get("loras"):
+        out["loras"] = list(profile["loras"])
+    return out
+
+
+#: The library's names for a missing part (`ImageModelDetail.missing`), and the
+#: slots that fill each: a VAE (or the tiny one), or any text encoder slot.
+_PART_WORDS = {"vae": "VAE", "text_encoder": "text encoder"}
+_ENCODER_SLOTS = frozenset({"llm", "llm_vision", "t5xxl", "clip_l", "clip_g"})
+
+
+def _filled(part: str, slots: dict[str, str]) -> bool:
+    if part == "vae":
+        return bool(slots.get("vae") or slots.get("tae") or slots.get("taesd"))
+    if part == "text_encoder":
+        return any(slots.get(slot) for slot in _ENCODER_SLOTS)
+    return bool(slots.get(part))
 
 
 _RUNNABLE = ("runs", "may_run")
@@ -435,7 +475,16 @@ class NodeActions:
             if existing is None:
                 result = await actions.declare_runtime(context, spec)
             else:
-                for key in ("engine", "modelPath", "mode", "flags", "extraArgs", "env"):
+                for key in (
+                    "engine",
+                    "modelPath",
+                    "mode",
+                    "flags",
+                    "extraArgs",
+                    "env",
+                    "slots",
+                    "loras",
+                ):
                     if _declared(existing, key) != _declared(spec, key):
                         raise ValueError(
                             f"Runtime {spec.name!r} already exists with different {key}; "

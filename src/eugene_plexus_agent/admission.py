@@ -1122,6 +1122,7 @@ _ENGINE_NAMES = {
     EngineKind.mlx: "MLX",
     EngineKind.kev: "Kev",
     EngineKind.strata: "Strata",
+    EngineKind.sd_cpp: "stable-diffusion.cpp",
 }
 
 
