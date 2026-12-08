@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "files": {
     "contracts/run-operations.json": {
-      "sha256": "ae404913912b67f5e8bb66859dec345035d15fccfc925177819a8d1dfbf41fb9"
+      "sha256": "959bae5c903970e85b6b6e771829bcabfca73da4f87ea9f2a56efcd67427bf13"
     },
     "scripts/check-vendored.py": {
       "sha256": "e9427b74fb4194ecd1df1abf1d510a3df18606e3c07a2a60043e74bba7422d11"

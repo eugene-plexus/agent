@@ -1260,6 +1260,53 @@
         ],
         "title": "ClaimedOperation"
       },
+      "ComponentDetail": {
+        "properties": {
+          "role": {
+            "$ref": "#/components/schemas/ComponentRole"
+          },
+          "slot": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Slot",
+            "description": "The slot it most likely fills, from its tensors: `vae`, `tae`,\n`clip_l`, `clip_g`, `t5xxl`, `llm`. A guess the person can\noverride by choosing it for another slot.\n"
+          },
+          "family": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Family",
+            "description": "What its tensors show it belongs to, when they show it (`t5`, `clip_l`, `clip_g`, `sdxl`)."
+          }
+        },
+        "type": "object",
+        "required": [
+          "role"
+        ],
+        "title": "ComponentDetail",
+        "description": "A single-file part of an image model (row 67a), on an item whose\n`kind` is `component`."
+      },
+      "ComponentRole": {
+        "type": "string",
+        "enum": [
+          "diffusion",
+          "vae",
+          "text_encoder"
+        ],
+        "title": "ComponentRole",
+        "description": "Which part of an image model a file is (row 67a), read off its\ntensors. `diffusion` is the denoising network (UNet or diffusion\ntransformer), `vae` turns latents into pixels (a TAE too), and\n`text_encoder` reads the prompt."
+      },
       "Download": {
         "properties": {
           "id": {
@@ -1737,10 +1784,11 @@
           "vllm",
           "mlx",
           "kev",
-          "strata"
+          "strata",
+          "sd_cpp"
         ],
         "title": "EngineKind",
-        "description": "Which engine adapter constructs the argv and interprets\nreadiness. Deliberately a closed enum rather than a free string:\nan engine is supported exactly when an adapter exists for it,\nand without an adapter there is nothing that knows how to start\nit or tell when it is ready.\n\n`strata` is experimental. It launches Strata's Python HTTP\nserver and native engine together, and loads a model Strata\nprepared (`ModelFormat` `prepared`): `RuntimeSpec.modelPath`\nnames that model's provenance file (`PreparedProvenance`), whose\n`entry` is Strata's own JSON configuration. A runtime declared\nbefore LS3 may name the JSON configuration itself; that still\nlaunches. It does not accept an arbitrary GGUF, and does not yet\nprepare one itself (LS5).\n\n`kev` drives upstream `python -m kev.serve` and loads Kev\ndecision checkpoints (`kev_checkpoint` format) — a decision\nmodel, not a chat model: its server speaks the System One\nprotocol and its companion driver serves `POST /v1/decide`,\nnever completions. Like vLLM it loads the model *before*\nbinding its port (read off `kev/serve.py` at the pinned commit\nand observed live 2026-09-22), so alive-and-refusing is\n`loading`; unlike every other engine it handles one request at\na time, which its driver advertises as a concurrency limit.\nIts bind is hardcoded to loopback upstream, which is the\nposture Eugene wants: the gateway is the authenticated front\ndoor.\n\n`llama_cpp` drives upstream `llama-server` and loads GGUF.\n`vllm` drives upstream `vllm serve` and loads safetensors.\n`mlx` drives upstream `mlx_lm.server` and loads MLX-format\nsafetensors, on Apple silicon only; not experimental since its\nrun on GitHub's macOS runners (A4, 2026-09-30). We never ship an engine — every\none of them is an upstream project we wrap and track.\n\nThey differ in far more than argv, and that is why readiness\nis per-adapter rather than one shared TCP check:\n`llama-server` answers `/health` while it loads and reports that\nit is loading, whereas vLLM binds its port *before* loading the\nmodel and refuses connections until the model is in memory — so\nfor minutes it is indistinguishable, over the network alone,\nfrom a process that died. `mlx_lm.server` is a third mechanism\nagain and the most awkward: it serves HTTP immediately, and at\nthe pinned release its `/health` answers a hardcoded\n`{\"status\": \"ok\"}` while the model is still loading on another\nthread, so **no read-only probe can tell loading from ready**.\nIts adapter proves residency by asking for one token, once per\nprocess, and only then treats the health endpoint as evidence.\n(Upstream `main` has since taught `/health` to answer 503\n`unavailable` while loading; the adapter reads that as loading\ntoo, so a future pin gets the cheap probe for free.) They\ndiffer in acquisition too: a llama.cpp build is fetched and\nverified by us, while vLLM and mlx-lm are Python packages the\noperator installs themselves. See `EngineAcquisition.policy`.\n\nLives here rather than on the agent because two components\nreference it: the agent's engines and runtimes, and a\nlibrary `ModelProfile`, which names the engine its launch flags\nare written for."
+        "description": "Which engine adapter constructs the argv and interprets\nreadiness. Deliberately a closed enum rather than a free string:\nan engine is supported exactly when an adapter exists for it,\nand without an adapter there is nothing that knows how to start\nit or tell when it is ready.\n\n`strata` is experimental. It launches Strata's Python HTTP\nserver and native engine together, and loads a model Strata\nprepared (`ModelFormat` `prepared`): `RuntimeSpec.modelPath`\nnames that model's provenance file (`PreparedProvenance`), whose\n`entry` is Strata's own JSON configuration. A runtime declared\nbefore LS3 may name the JSON configuration itself; that still\nlaunches. It does not accept an arbitrary GGUF, and does not yet\nprepare one itself (LS5).\n\n`kev` drives upstream `python -m kev.serve` and loads Kev\ndecision checkpoints (`kev_checkpoint` format) — a decision\nmodel, not a chat model: its server speaks the System One\nprotocol and its companion driver serves `POST /v1/decide`,\nnever completions. Like vLLM it loads the model *before*\nbinding its port (read off `kev/serve.py` at the pinned commit\nand observed live 2026-09-22), so alive-and-refusing is\n`loading`; unlike every other engine it handles one request at\na time, which its driver advertises as a concurrency limit.\nIts bind is hardcoded to loopback upstream, which is the\nposture Eugene wants: the gateway is the authenticated front\ndoor.\n\n`sd_cpp` (\"stable-diffusion.cpp\", row 67a) drives upstream\n`sd-server` and loads image models: a GGUF or a single-file\nsafetensors whose task is `image_generation`, with its companion\nfiles (VAE, text encoders) named one by one on the command line\n(`RuntimeSpec.slots`) and LoRAs applied per request\n(`RuntimeSpec.loras`). Like vLLM it loads before it binds its\nport, so alive-and-refusing is `loading`. It runs one generation\nat a time. Eugene never points it at a Library folder to scan\n(`--model-dir`) and never lets it download (`--autodl`): the\nLibrary is the home of every model file.\n\n`llama_cpp` drives upstream `llama-server` and loads GGUF.\n`vllm` drives upstream `vllm serve` and loads safetensors.\n`mlx` drives upstream `mlx_lm.server` and loads MLX-format\nsafetensors, on Apple silicon only; not experimental since its\nrun on GitHub's macOS runners (A4, 2026-09-30). We never ship an engine — every\none of them is an upstream project we wrap and track.\n\nThey differ in far more than argv, and that is why readiness\nis per-adapter rather than one shared TCP check:\n`llama-server` answers `/health` while it loads and reports that\nit is loading, whereas vLLM binds its port *before* loading the\nmodel and refuses connections until the model is in memory — so\nfor minutes it is indistinguishable, over the network alone,\nfrom a process that died. `mlx_lm.server` is a third mechanism\nagain and the most awkward: it serves HTTP immediately, and at\nthe pinned release its `/health` answers a hardcoded\n`{\"status\": \"ok\"}` while the model is still loading on another\nthread, so **no read-only probe can tell loading from ready**.\nIts adapter proves residency by asking for one token, once per\nprocess, and only then treats the health endpoint as evidence.\n(Upstream `main` has since taught `/health` to answer 503\n`unavailable` while loading; the adapter reads that as loading\ntoo, so a future pin gets the cheap probe for free.) They\ndiffer in acquisition too: a llama.cpp build is fetched and\nverified by us, while vLLM and mlx-lm are Python packages the\noperator installs themselves. See `EngineAcquisition.policy`.\n\nLives here rather than on the agent because two components\nreference it: the agent's engines and runtimes, and a\nlibrary `ModelProfile`, which names the engine its launch flags\nare written for."
       },
       "GgufDetail": {
         "properties": {
@@ -1941,6 +1989,166 @@
         "type": "object",
         "title": "HTTPValidationError"
       },
+      "ImageModelDetail": {
+        "properties": {
+          "layout": {
+            "$ref": "#/components/schemas/ImageModelLayout"
+          },
+          "family": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Family",
+            "description": "The family the file declares or its tensors show: a GGUF's\n`general.architecture` (`flux`, `sd3`, `qwen_image`, ...), or\nwhat the tensor names show for a safetensors (`sd1`, `sdxl`,\n`flux`, ...). Free-form, never checked against a list: an\nengine decides what it runs when it loads.\n"
+          },
+          "slots": {
+            "items": {
+              "$ref": "#/components/schemas/ImageSlot"
+            },
+            "type": "array",
+            "title": "Slots",
+            "description": "Every slot the model's files show, with its automatic file:\nthe model's own weights first. A `checkpoint` lists `model`\nalone.\n"
+          },
+          "missing": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Missing",
+            "description": "The ids of required slots no file fills, so the console says\nwhat to add before a launch fails. Empty: nothing known to be\nmissing.\n"
+          },
+          "engineNote": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Enginenote",
+            "description": "Why no engine here runs this layout, when that is known: a\ndiffusers folder that stable-diffusion.cpp does not load as a\nfolder.\n"
+          }
+        },
+        "type": "object",
+        "required": [
+          "layout",
+          "slots"
+        ],
+        "title": "ImageModelDetail",
+        "description": "An image model's own facts (row 67a), read off its files. Present\nwhen `task` is `image_generation`."
+      },
+      "ImageModelLayout": {
+        "type": "string",
+        "enum": [
+          "checkpoint",
+          "diffusion",
+          "diffusers"
+        ],
+        "title": "ImageModelLayout",
+        "description": "How an image model's files are laid out (row 67a), which decides how\nan engine is given them.\n\n* `checkpoint` — one file that holds everything: the diffusion\n  network, its VAE and its text encoders (a Stable Diffusion 1.x or\n  SDXL checkpoint). Started with the file alone (slot `model`).\n* `diffusion` — the diffusion network alone (a FLUX, Z-Image or\n  Qwen-Image transformer, or a UNet without its VAE and encoders).\n  It needs companion files in other slots (`ImageModelDetail.slots`).\n* `diffusers` — a diffusers folder (`model_index.json` with one\n  subfolder per part). One model, never one per subfolder."
+      },
+      "ImageSlot": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Id",
+            "description": "The engine's slot id (`ImageSlotFiles` keys)."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ComponentRole"
+          },
+          "required": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Required",
+            "description": "The model cannot start without this slot filled. Known from the\nmodel's own files (a diffusion network alone always needs a VAE\nand at least one text encoder). Which text encoder an\narchitecture needs is the engine's knowledge: when nothing says,\nthe engine names what is missing when it loads.\n",
+            "default": false
+          },
+          "path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Path",
+            "description": "The automatic file, as the library spells it. Absent when `source` is `bundled` or `none`."
+          },
+          "modelId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Modelid",
+            "description": "The library item this file is, when it is one (a text encoder that is also a chat model, a component)."
+          },
+          "source": {
+            "$ref": "#/components/schemas/ImageSlotSource"
+          },
+          "need": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Need",
+            "description": "When the slot is empty and required: what to add, in words\n(\"Add a VAE for this model\"). A failure that names its cause.\n"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "source"
+        ],
+        "title": "ImageSlot",
+        "description": "One part of an image model and the file that fills it by default\n(row 67a). The default needs no choice from the person; each slot\nis still theirs to change on a profile (`ModelProfileSpec.slots`)."
+      },
+      "ImageSlotFiles1": {
+        "type": "string",
+        "minLength": 1,
+        "title": "ImageSlotFiles1"
+      },
+      "ImageSlotSource": {
+        "type": "string",
+        "enum": [
+          "bundled",
+          "same_folder",
+          "profile",
+          "none"
+        ],
+        "title": "ImageSlotSource",
+        "description": "Where an image model's slot file came from (row 67a).\n\n* `bundled` — inside the model's own file (a checkpoint's VAE).\n* `same_folder` — a companion file found beside the model, of the\n  kind the slot takes. The automatic choice.\n* `profile` — the person chose it on a profile (shown on the\n  profile, not here).\n* `none` — nothing found. `ImageSlot.need` says what to add."
+      },
       "Intent": {
         "properties": {
           "node": {
@@ -2045,6 +2253,16 @@
         "title": "KevCheckpointDetail",
         "description": "Kev-checkpoint-specific metadata. Present iff `format` is\n`kev_checkpoint`. The point of recording it is\nreproducibility: a checkpoint is only half a runnable model —\nthe loader downloads the named base separately — so an operator\nrestoring a node offline needs to know exactly which base\nweights, at which revision, the launch will ask for. The\nadapter, decision head, tokenizer and calibration/provenance\nfiles are all in `files` with their roles; the license rides the\ncheckpoint's own metadata on disk."
       },
+      "LibraryItemKind": {
+        "type": "string",
+        "enum": [
+          "model",
+          "lora",
+          "component"
+        ],
+        "title": "LibraryItemKind",
+        "description": "What a library item is (row 67a). Absent: `model`, as every item\nwas before.\n\n* `model` — something an engine runs: `LibraryModel.task` says what\n  it does.\n* `lora` — a LoRA (low-rank adapter): weights applied on top of a\n  base model, never run alone (`LoraDetail`). An image model's\n  LoRAs are applied from a profile's stack\n  (`ModelProfileSpec.loras`). The same kind is meant for a language\n  model's adapters (row 61): a GGUF with `general.type` `adapter`\n  and a safetensors adapter folder, listed under their base.\n* `component` — one part of an image model that is not a model by\n  itself: a single-file VAE or text encoder (`ComponentDetail`).\n  It fills a slot of an image model (`ImageSlotFiles`). A text\n  encoder that is also a language model (a Qwen 3 GGUF) stays a\n  `model` and can fill a slot too."
+      },
       "LibraryModel": {
         "properties": {
           "id": {
@@ -2055,7 +2273,7 @@
           "path": {
             "type": "string",
             "title": "Path",
-            "description": "Absolute path, verbatim, in the operator's own layout — the\nmodel's real identity, reported in full because the `id` is\nnot human-readable and nothing here should be hidden behind\na handle.\n\nA `.gguf` file for GGUF (the **first** shard when split), a\ndirectory for safetensors, the provenance file\n(`<name>.eugene-prepared.json`) for `prepared`. This is what\ngoes on a runtime's `modelPath`.\n\n**A path on the host this library runs on** — inside its\ncontainer, if it runs in one. A node that runs the engine\nelsewhere reaches the same file through its agent's\n`pathMappings` (M11): the declaration keeps this spelling,\nand the node resolves its own at every spawn. So this string\nis both the model's identity install-wide and the left-hand\nside of any mapping that reaches it.\n"
+            "description": "Absolute path, verbatim, in the operator's own layout — the\nmodel's real identity, reported in full because the `id` is\nnot human-readable and nothing here should be hidden behind\na handle.\n\nA `.gguf` file for GGUF (the **first** shard when split), a\ndirectory for safetensors (or one `.safetensors` file for an\nimage model, a component or a LoRA that is a single file, row\n67a), the provenance file\n(`<name>.eugene-prepared.json`) for `prepared`. This is what\ngoes on a runtime's `modelPath`.\n\n**A path on the host this library runs on** — inside its\ncontainer, if it runs in one. A node that runs the engine\nelsewhere reaches the same file through its agent's\n`pathMappings` (M11): the declaration keeps this spelling,\nand the node resolves its own at every spawn. So this string\nis both the model's identity install-wide and the left-hand\nside of any mapping that reaches it.\n"
           },
           "root": {
             "anyOf": [
@@ -2172,6 +2390,57 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/ModelCapabilities"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LibraryItemKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "task": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelTask"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the model does, for eligibility (row 67a). Absent: `text`.\nOnly a `kind` `model` item has one.\n"
+          },
+          "image": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ImageModelDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lora": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LoraDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "component": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ComponentDetail"
               },
               {
                 "type": "null"
@@ -2353,6 +2622,109 @@
         "title": "LibraryModel",
         "description": "One launchable model on this host.\n\nThe format-independent facts are here; exactly one of `gguf`,\n`safetensors`, `kev` or `prepared` carries the rest. That split is not tidiness — a\nquant tier is a GGUF concept and an exact parameter count is a\nsafetensors one, and flattening both into one object would\nproduce a schema half of whose fields are null for any given\nmodel."
       },
+      "LoraDetail": {
+        "properties": {
+          "task": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelTask"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the base model does. Absent when the file does not show it."
+          },
+          "baseFamily": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Basefamily",
+            "description": "The family of base model it was trained on (\"sdxl\", \"sd1\",\n\"flux\"), shown as \"SDXL LoRA\". A family that looks wrong for a\nmodel is a warning, never a block: the engine decides when it\nloads, and its message is shown.\n"
+          },
+          "familySource": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LoraFamilySource"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "baseModel": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Basemodel",
+            "description": "The base model's name as the file's metadata gives it, when it gives one."
+          },
+          "rank": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rank",
+            "description": "The adapter's rank, from its tensor shapes."
+          }
+        },
+        "type": "object",
+        "title": "LoraDetail",
+        "description": "A LoRA's facts (row 67a), on an item whose `kind` is `lora`. Written\nto serve a language model's adapters too (row 61)."
+      },
+      "LoraFamilySource": {
+        "type": "string",
+        "enum": [
+          "metadata",
+          "tensors"
+        ],
+        "title": "LoraFamilySource",
+        "description": "Where `LoraDetail.baseFamily` was read: the file's own metadata\n(kohya's `ss_base_model_version`, `modelspec.architecture`, a\nGGUF's `general.architecture`), or the shape of its tensors."
+      },
+      "LoraStackEntry": {
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Path",
+            "description": "The LoRA file, as the library spells it (`LibraryModel.path` of\nan item whose `kind` is `lora`). A node resolves it to its own\nspelling at every spawn.\n"
+          },
+          "weight": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Weight",
+            "description": "How strongly it applies, as the engine takes it: 1.0 is full\nstrength, 0 is none, and a negative weight is allowed.\n",
+            "default": 1.0
+          }
+        },
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "title": "LoraStackEntry",
+        "description": "One LoRA in an ordered stack (row 67a, Troy 2026-12-08: several at\nonce, each with its own weight). The same shape on a profile\n(`ModelProfileSpec.loras`) and a runtime (`RuntimeSpec.loras`), so\ncomposing one into the other is a copy."
+      },
       "Method": {
         "type": "string",
         "enum": [
@@ -2467,6 +2839,18 @@
             ],
             "title": "Decision",
             "description": "A decision model: it answers typed questions with structured\nprobabilities through `POST /v1/systemone`, and it does not\nchat — `chat` is false whenever this is true, and offering\nit a conversation fails clearly instead of producing prose.\nTrue for a `kev_checkpoint`.\n"
+          },
+          "imageGeneration": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Imagegeneration",
+            "description": "An image model (row 67a): diffusion weights that make images\nfrom a prompt (`task` `image_generation`). `chat` is false\nwhenever this is true. Read off the file itself, never off a\nlist of known architectures: a GGUF whose tensors are diffusion\nblocks rather than a language model's, a single-file\nsafetensors holding a UNet or a diffusion transformer, or a\ndiffusers folder (`model_index.json`).\n"
           }
         },
         "type": "object",
@@ -2494,6 +2878,18 @@
               }
             ],
             "title": "Sizebytes"
+          },
+          "slot": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Slot",
+            "description": "For a `vae` or `text_encoder` file, and for an image model's\n`weights`: the engine slot it fills (`ImageSlotFiles` keys:\n`diffusion_model`, `model`, `vae`, `tae`, `llm`, `t5xxl`,\n`clip_l`, `clip_g`, ...).\n"
           }
         },
         "type": "object",
@@ -2514,10 +2910,12 @@
           "config",
           "tokenizer",
           "index",
-          "other"
+          "other",
+          "vae",
+          "text_encoder"
         ],
         "title": "ModelFileRole",
-        "description": "* `weights` — the file named on the launch line. Exactly one per\n  model: the single `.gguf`, the first shard of a split one, or\n  the primary safetensors file.\n* `shard` — the second through Nth part of a split model.\n* `projector` — a vision projector (`general.type: mmproj`),\n  which is why it is a role here and not a model of its own.\n* `draft` — a speculative-decoding companion beside a GGUF model\n  (`GgufSpeculation.draftFiles`): a separate MTP head or a small\n  draft model. Like a projector, it belongs to the model beside\n  it, and several quants of one model can share it.\n* `config` / `tokenizer` / `index` — safetensors sidecars.\n* `other` — present in the model's directory, counted in\n  `sizeBytes`, not classified."
+        "description": "* `weights` — the file named on the launch line. Exactly one per\n  model: the single `.gguf`, the first shard of a split one, or\n  the primary safetensors file.\n* `shard` — the second through Nth part of a split model.\n* `projector` — a vision projector (`general.type: mmproj`),\n  which is why it is a role here and not a model of its own.\n* `draft` — a speculative-decoding companion beside a GGUF model\n  (`GgufSpeculation.draftFiles`): a separate MTP head or a small\n  draft model. Like a projector, it belongs to the model beside\n  it, and several quants of one model can share it.\n* `config` / `tokenizer` / `index` — safetensors sidecars.\n* `other` — present in the model's directory, counted in\n  `sizeBytes`, not classified.\n* `vae` / `text_encoder` — an image model's companion (row 67a): a\n  VAE (or TAE) that turns latents into pixels, or a text encoder\n  (CLIP, T5, or a language model such as Qwen 3) that reads the\n  prompt. `ModelFile.slot` says which slot of the engine it fills.\n  Like a projector it is listed with the model it serves, so a\n  delete keeps it while another model or profile names it. The\n  same file may also be a library item of its own (a text-encoder\n  GGUF is a chat model too)."
       },
       "ModelFormat": {
         "type": "string",
@@ -2675,6 +3073,34 @@
             ],
             "title": "Env"
           },
+          "slots": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/ImageSlotFiles1"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Slots"
+          },
+          "loras": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/LoraStackEntry"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Loras"
+          },
           "notes": {
             "anyOf": [
               {
@@ -2741,6 +3167,15 @@
         ],
         "title": "ModelStatus",
         "description": "* `present` — found on disk and readable.\n* `missing` — not found by the last scan, but profiles are\n  saved against it, so the entry survives. **Moving a model\n  produces this**, plus a new entry at the new path: nothing\n  guesses that a file which vanished from one root and appeared\n  in another is the same file, because a wrong guess silently\n  applies one model's tuning to another. The profiles stay here\n  until the person moves them (`POST /v1/models/{id}/relocate`),\n  which needs a `fingerprint` that proves the new file has the\n  same contents, or an explicit confirmation when none was saved.\n* `unreadable` — the files are there and something about them\n  did not work. `error` says what."
+      },
+      "ModelTask": {
+        "type": "string",
+        "enum": [
+          "text",
+          "image_generation"
+        ],
+        "title": "ModelTask",
+        "description": "What a model does, for eligibility (row 67a). A model meets an\nengine's requirement only when the tasks agree, so vLLM does not\nclaim a diffusion safetensors and llama.cpp does not claim a\ndiffusion GGUF. Absent means `text`, on a model, a candidate and a\nrequirement alike, so every model and engine from before row 67a\nkeeps its answer. Room is left for `text_to_speech` and\n`speech_to_text` (row 67b).\n\n* `text` — a language model: chat, completion, embeddings,\n  reranking, decisions.\n* `image_generation` — a diffusion model that makes images from a\n  prompt (and edits them, where its engine says so)."
       },
       "OllamaDetail": {
         "properties": {
