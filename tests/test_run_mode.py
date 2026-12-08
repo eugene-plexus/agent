@@ -474,7 +474,12 @@ def test_only_llama_cpp_starts_a_search_model(adapter: LlamaCppAdapter) -> None:
     from eugene_plexus_agent.engines import adapter_for
 
     for mode in RuntimeMode:
-        assert adapter.accepts_mode(mode)
+        # Row 67a: an image model is stable-diffusion.cpp's, never llama.cpp's.
+        assert adapter.accepts_mode(mode) is (mode is not RuntimeMode.image), mode
+    image = adapter_for(EngineKind.sd_cpp)
+    assert image is not None
+    assert image.accepts_mode(RuntimeMode.image) and image.accepts_mode(RuntimeMode.auto)
+    assert not image.accepts_mode(RuntimeMode.chat)
     for kind in (EngineKind.vllm, EngineKind.mlx, EngineKind.strata):
         other = adapter_for(kind)
         assert other is not None

@@ -710,8 +710,8 @@ _FLAG_FIELDS: list[ConfigField] = [
         key="offloadToCpu",
         label="Keep weights in system memory",
         description=(
-            "Keeps the weights in system memory and moves each part to the card when it is "
-            "used: slower, and needs much less card memory (`--offload-to-cpu`)."
+            "Keeps the weights in system memory and moves each part to the card when used "
+            "(`--offload-to-cpu`). Slower, but needs much less card memory."
         ),
         category="memory",
         valueType=ConfigValueType.boolean,
