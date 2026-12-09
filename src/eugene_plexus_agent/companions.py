@@ -35,7 +35,7 @@ component that merely *shares the name* — an operator's hand-made
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -100,6 +100,9 @@ MANAGED_KEYS = (
     # LoRA stack (`<weight> <path>`, paths as this node opens them).
     "imageModel",
     "imageLoras",
+    # Row 67a-3: each Library folder as the Library spells it, a tab, and how
+    # this node opens it, so the companion can open a request's own LoRA.
+    "imageLibraryFolders",
 )
 
 #: Handed to every companion at spawn, naming `MANAGED_KEYS`, so the driver
@@ -150,6 +153,7 @@ def render_config(
         "slotPinning": None,
         "imageModel": None,
         "imageLoras": None,
+        "imageLibraryFolders": None,
     }
     for key, value in (overrides or {}).items():
         if key not in MANAGED_KEYS:
@@ -250,6 +254,26 @@ def set_local_path_resolver(resolve: Callable[[str], str] | None) -> None:
     _local_path = resolve
 
 
+#: Row 67a-3: the Library's folders as the Library spells them (the agent's
+#: folder cache), set at startup. None or empty: the companion is told none,
+#: and refuses a request's own LoRA saying why.
+_library_folders: Callable[[], Sequence[str]] | None = None
+
+
+def set_library_folders(folders: Callable[[], Sequence[str]] | None) -> None:
+    global _library_folders
+    _library_folders = folders
+
+
+def _folders_here() -> list[str] | None:
+    """Each Library folder, a tab, and the path this node opens it by."""
+    if _library_folders is None:
+        return None
+    resolve = _local_path or (lambda path: path)
+    out = [f"{folder}\t{resolve(folder)}" for folder in _library_folders() if folder]
+    return out or None
+
+
 def _with_local_paths(spec: RuntimeSpec) -> RuntimeSpec:
     if _local_path is None or not spec.loras:
         return spec
@@ -265,7 +289,10 @@ def companion_overrides(spec: RuntimeSpec) -> dict[str, Any]:
     adapter = adapter_for(spec.engine)
     if adapter is None:
         return {}
-    return dict(adapter.companion_overrides(_with_local_paths(spec)))
+    overrides = dict(adapter.companion_overrides(_with_local_paths(spec)))
+    if overrides.get("imageModel") is True:
+        overrides["imageLibraryFolders"] = _folders_here()
+    return overrides
 
 
 def upstream_model_id(spec: RuntimeSpec) -> str | None:

@@ -489,3 +489,27 @@ def test_a_stack_of_two_loras_reaches_the_engine_in_order(monkeypatch: pytest.Mo
         runtime_name="c", alias="c", overrides=companions.companion_overrides(chat)
     )
     assert plain["imageModel"] is None and plain["imageLoras"] is None
+
+
+def test_the_companion_learns_how_this_node_opens_each_library_folder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Row 67a-3: a request may name any Library LoRA, so the companion is
+    handed each Library folder as the Library spells it and as this node
+    opens it, tab-separated; it opens a request's LoRA only inside one."""
+    spec = run_worker.runtime_spec(_MODEL, _PROFILE, start=False)
+    monkeypatch.setattr(companions, "_local_path", lambda p: p.replace("/srv/models", "/mnt/m"))
+    monkeypatch.setattr(companions, "_library_folders", lambda: ["/srv/models", "/srv/more"])
+    managed = companions.render_config(
+        runtime_name=spec.name, alias="flux", overrides=companions.companion_overrides(spec)
+    )
+    assert managed["imageLibraryFolders"] == ["/srv/models\t/mnt/m", "/srv/more\t/srv/more"]
+    chat = RuntimeSpec(name="c", engine=EngineKind.llama_cpp, modelPath="/m.gguf", port=1)
+    plain = companions.render_config(
+        runtime_name="c", alias="c", overrides=companions.companion_overrides(chat)
+    )
+    assert plain["imageLibraryFolders"] is None
+    # Folders not read yet: nothing, so the driver says why it cannot open a LoRA.
+    monkeypatch.setattr(companions, "_library_folders", lambda: [])
+    empty = companions.companion_overrides(spec)
+    assert empty.get("imageLibraryFolders") is None

@@ -69,6 +69,7 @@ def test_declaring_a_runtime_declares_its_companion(
         # Row 67a: an image engine's keys, rendered null for every other engine.
         "imageModel": None,
         "imageLoras": None,
+        "imageLibraryFolders": None,
     }
     # And it was handed to the component supervisor to spawn.
     assert ("add_and_start", "qwen3-a-driver") in stub_supervisor.calls
