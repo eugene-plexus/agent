@@ -36,6 +36,7 @@ from .._generated.models import (
     ConfigSchema,
     EngineFitModel,
     EngineKind,
+    EngineRecipe,
     HostAccelerator,
     ManualInstall,
     ModelFormat,
@@ -326,6 +327,12 @@ class EngineAdapter(abc.ABC):
         `accepts` for every engine whose rules are not its build's; llama.cpp's
         architectures are (LS2)."""
         return self.accepts
+
+    def recipes_for(self, found: DiscoveredBinary | None) -> list[EngineRecipe]:
+        """The model recipes the installed build `found` declares (row
+        67a-2): stable-diffusion.cpp's, read from its source at its tag.
+        None for every other engine."""
+        return []
 
     def supported_models_here(self) -> tuple[SupportedModel, ...]:
         """`supported_models` as this node reports them: an engine whose

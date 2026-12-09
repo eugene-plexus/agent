@@ -395,11 +395,14 @@ def plan_for(
     overlaps a Library folder, for protecting a copy a runtime still holds;
     nothing is copied by such a plan.
 
-    `companions` are files beside the model that the declaration also
-    loads (SD1: a drafting companion), declared as the model is. They join
-    the copy in their own places, so the engine opens them beside the
-    model's copy. One that is not there is left out, to fail the launch
-    with its own reason rather than block the model's copy.
+    `companions` are files the declaration also loads (SD1: a drafting
+    companion; row 67a-2: an image model's parts and LoRAs), declared as
+    the model is. Each joins the copy at its own name in its Library folder
+    (`relative_name`), which is where the launch opens it (each part is
+    resolved through its own plan, `resolve_local_path`), so a part in
+    another folder of the Library, or on another drive, is copied too. One
+    that is not there, or that has no name inside the copy folder, is left
+    out, to be opened where it is, rather than block the model's copy.
 
     None also covers the case that matters more than it looks: a source
     that is **already inside the copy directory**. Without it, a restart
@@ -453,11 +456,19 @@ def plan_for(
             files = tuple(saved_members)
     if files is None:
         return None
+    extras: list[CopyMember] = []
     for extra in companions:
         local = resolve_model_path(extra, rules, expand=expand).local_path
-        if os.path.isfile(local) and local not in files:
-            files = (*files, local)
-    if len(files) <= 1:
+        if not os.path.isfile(local) or local in files:
+            continue
+        if any(m.source == local for m in extras):
+            continue
+        name = relative_name(extra, rules)
+        extra_destination = os.path.join(settings.directory, *name.split("/")) if name else ""
+        if not name or not _inside_copy_dir(extra_destination, settings.directory):
+            continue
+        extras.append(CopyMember(local, extra_destination))
+    if len(files) <= 1 and not extras:
         return CopyPlan(declared=declared, source=source, destination=destination, root=root)
     # Keep the established copy layout, independently of which Library
     # folder root must answer before a missing member means removal.
@@ -475,6 +486,15 @@ def plan_for(
         if not _inside_copy_dir(member_destination, settings.directory):
             return None
         members.append(CopyMember(path, member_destination))
+    taken = {os.path.normcase(m.destination) for m in members}
+    for extra_member in extras:
+        key = os.path.normcase(extra_member.destination)
+        if key in taken:
+            # Two files, one name in the copy (two Library folders holding
+            # the same relative path): the companion is opened where it is.
+            continue
+        taken.add(key)
+        members.append(extra_member)
     return CopyPlan(
         declared=declared, source=source, destination=destination, members=tuple(members), root=root
     )

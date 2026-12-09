@@ -576,9 +576,12 @@ def test_s3_a_hostile_record_does_not_break_the_schema(
     assert "1 file here is not marked as Eugene's copy." in field["status"]["text"]
 
 
-def test_s3_a_companion_on_another_drive_means_no_copy(
+def test_s3_a_companion_on_another_drive_keeps_its_library_name(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Review S3, revised by row 67a-2: a companion is placed by its name in
+    its Library folder, never by a path relative to the model's, so one on
+    another drive joins the copy instead of raising or cancelling it."""
     rule = _share(tmp_path, MODEL, OTHER)
     conf = _settings(tmp_path)
     real = mc.os.path.relpath
@@ -589,7 +592,11 @@ def test_s3_a_companion_on_another_drive_means_no_copy(
         return real(path, start)
 
     monkeypatch.setattr(mc.os.path, "relpath", across_drives)
-    assert mc.plan_for(MODEL, [rule], conf, companions=[OTHER]) is None
+    plan = mc.plan_for(MODEL, [rule], conf, companions=[OTHER])
+    assert plan is not None
+    assert Path(plan.files[-1].destination) == (
+        tmp_path / "copies" / "qwen" / "Qwen3-1.7B-Q4_K_M.gguf"
+    )
 
 
 def test_s4_a_copy_folder_in_a_library_folder_copies_nothing(tmp_path: Path) -> None:

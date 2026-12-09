@@ -56,6 +56,7 @@ from .._generated.models import (
     ConfigValueType,
     EngineFitModel,
     EngineKind,
+    EngineRecipe,
     FitModelKind,
     HostAccelerator,
     ModelFormat,
@@ -67,6 +68,7 @@ from .._generated.models import (
     RuntimeSpec,
 )
 from ..child_env import child_environment
+from . import sd_cpp_recipes
 from .acquisition import (
     AcquisitionPlan,
     GitHubReleases,
@@ -225,6 +227,29 @@ class SdCppAdapter(EngineAdapter):
     experimental = True
 
     releases = GitHubReleases(SD_CPP_REPO)
+
+    # --- recipes (row 67a-2) ----------------------------------------------
+
+    def recipes_for(self, found: DiscoveredBinary | None) -> list[EngineRecipe]:
+        """The installed build's own recipes once they have been read from
+        its source at its tag; none before that, with no build, or for a
+        build with no release tag. Eugene keeps no copy (`sd_cpp_recipes`)."""
+        tag = sd_cpp_recipes.build_tag(found.version) if found is not None else None
+        if tag is None:
+            return []
+        return list(self.installed_recipes().get(tag) or [])
+
+    def installed_recipes(self) -> sd_cpp_recipes.InstalledRecipes:
+        """Each build's recipes, kept beside the builds by tag. Built once per
+        engine root: the root can move under a test."""
+        directory = self.managed_store().directory / "recipes"
+        if self._recipes is None or self._recipes_dir != directory:
+            self._recipes = sd_cpp_recipes.InstalledRecipes(directory)
+            self._recipes_dir = directory
+        return self._recipes
+
+    _recipes: sd_cpp_recipes.InstalledRecipes | None = None
+    _recipes_dir: Path | None = None
 
     # --- discovery --------------------------------------------------------
 

@@ -2706,6 +2706,7 @@ def describe_engines(
                 modelFormats=list(adapter.model_formats),
                 accepts=list(adapter.accepts_for(found)),
                 supportedModels=with_engine_version(adapter.supported_models_here(), found.version),
+                recipes=adapter.recipes_for(found) or None,
                 fit=fit,
                 experimental=adapter.experimental,
                 binaryPath=str(found.path),
