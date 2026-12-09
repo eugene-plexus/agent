@@ -1402,17 +1402,71 @@ class SupportedModel(BaseModel):
     )
 
 
-class EngineModelList(BaseModel):
+class EngineRecipeSlot(BaseModel):
     """
-    One engine's `supportedModels`, as a caller sends it to the
-    library's search (`CatalogueSearchRequest.engines`): the console the
-    picked node's, as it sends that node's `accepts` to the judge, so the
-    library calls no agent.
+    One part a recipe loads, as the engine declares it (row 67a-2).
+    """
+
+    id: str = Field(
+        ...,
+        description="The engine's slot id (`diffusion_model`, `vae`, `llm`, `t5xxl`, ...), the keys of `ImageSlotFiles`.",
+        min_length=1,
+    )
+    required: bool | None = Field(
+        False, description='The model does not start without a file in this slot.'
+    )
+    label: str | None = Field(
+        None,
+        description='The engine\'s own words for the part, when it gives some ("Qwen 3 Text Encoder").',
+    )
+
+
+class EngineRecipe(BaseModel):
+    """
+    One model-loading recipe an engine declares (row 67a-2):
+    stable-diffusion.cpp's built-in `examples/server/recipes/*.json`,
+    the engine's own statement of which parts a model family needs.
+    Upstream data, read from the installed build's source at its tag;
+    never a list Eugene keeps. The library uses it to name an image
+    model's missing parts before a download, and links a hub repo to it
+    by the repo's `base_model` (`repoId`).
 
     """
 
-    engine: EngineKind
-    models: list[SupportedModel]
+    id: str = Field(
+        ...,
+        description="The recipe's own id (`flux1-dev`, `z-image-turbo`).",
+        min_length=1,
+    )
+    name: str = Field(..., description='Its own display name.')
+    description: str | None = None
+    modelUrl: str | None = Field(
+        None, description="The publisher's model page the recipe names (`model_url`)."
+    )
+    repoId: str | None = Field(
+        None,
+        description='The hub repo `modelUrl` names (`black-forest-labs/FLUX.1-dev`),\nwhen it names one: the repo a quantized or repacked model names\nas its `base_model`.\n',
+    )
+    slots: list[EngineRecipeSlot]
+    requiredAny: list[list[str]] | None = Field(
+        None,
+        description='Groups of slot ids of which at least one must be filled\n(`[["vae", "tae"]]`).\n',
+    )
+    features: list[str] | None = Field(
+        None,
+        description="The engine's feature names for the recipe (`ref_images` for an edit model).",
+    )
+    sizeMultiple: int | None = Field(
+        None, description='Width and height step, when the recipe sets one.', ge=1
+    )
+    defaults: dict[str, Any] | None = Field(
+        None,
+        description="The recipe's generation defaults, as the engine spells them (`steps`, `cfg_scale`, ...).",
+    )
+    build: str | None = Field(
+        None,
+        description='The engine build the recipe was read from (`master-1206-baf0da0`).',
+    )
 
 
 class EligibilityCandidate(BaseModel):
@@ -6330,6 +6384,23 @@ class PreparedProvenance(BaseModel):
     )
 
 
+class EngineModelList(BaseModel):
+    """
+    One engine's `supportedModels`, as a caller sends it to the
+    library's search (`CatalogueSearchRequest.engines`): the console the
+    picked node's, as it sends that node's `accepts` to the judge, so the
+    library calls no agent.
+
+    """
+
+    engine: EngineKind
+    models: list[SupportedModel]
+    recipes: list[EngineRecipe] | None = Field(
+        None,
+        description="The engine's recipes (`EngineDescriptor.recipes`, row 67a-2),\nfor the library's companion plan\n(`POST /v1/catalogue/companions`). Absent: none known.\n",
+    )
+
+
 class EngineFit(BaseModel):
     """
     One engine's answer to *does it fit in this node's memory*, by that
@@ -8782,6 +8853,10 @@ class EngineDescriptor(BaseModel):
     supportedModels: list[SupportedModel] | None = Field(
         None,
         description="The models this adapter publishes as supported (LS4,\nlibrary-sources-and-engines.md §4.4): each names its files on a\nhub at a pinned revision, and the preparation they need. A\nproperty of the adapter, not of this host: listed whether or\nnot the engine is installed, so Discover can show what an\nengine would run before it is. Read off the engine's own setup\nat the version the adapter pins (Strata v0.1.39: nine choices).\nEmpty for an engine that loads whatever its requirements\naccept. The console sends it to the library's search\n(`POST /v1/catalogue/search`), which lists it as a source.\n",
+    )
+    recipes: list[EngineRecipe] | None = Field(
+        None,
+        description="The model recipes the installed build declares (row 67a-2):\nstable-diffusion.cpp's built-in recipes, read from upstream's\nsource at the installed build's tag the first time the build is\nseen, in the background, and kept beside the engine's builds.\nNever shipped with Eugene: empty until the build's own recipes\nare in hand, and empty when the engine is not installed or its\nbuild has no tag. The console sends them with the engine's\n`supportedModels` (`EngineModelList.recipes`), so the library\ncan name an image model's parts before a download.\n",
     )
     fit: EngineFitModel | None = Field(
         None,
