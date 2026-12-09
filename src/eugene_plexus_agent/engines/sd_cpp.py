@@ -6,27 +6,32 @@ in upstream's source at `master-1206-baf0da0` (2026-12-08,
 `.github/workflows/build.yml`) and is recorded in specs
 `docs/design/rows/row-67.md`, "what building found":
 
-  * **The model loads BEFORE the server listens.** `main` creates the
-    stable-diffusion context, then registers the routes, then calls
-    `svr.listen`. So this is vLLM's readiness shape: alive-and-refusing IS
-    loading, and any answer at all means the model is resident. With
-    `--eager-load` every weight is read at that point; without it some load
-    at the first image, and "ready" would not mean loaded.
+  * **The port opens before the model is on the card** (row 67a-4, measured
+    on an RTX 5090, specs#149). `main` creates the context and then listens,
+    but `--eager-load` only reads the files early: the weights reach the card
+    at the first picture, and `GET /sdcpp/v1/models/status` answers
+    `configured` the moment the port opens. So the supervisor makes one
+    smallest picture after the first answer (`warm_up`) and the runtime is
+    `loading` until it succeeds; a failed warm-up is a failed start.
   * **One image at a time.** Every generation route takes the one
     `sd_ctx_mutex`; a second request waits for the first. The companion
     driver therefore has nothing to batch.
-  * **Files, never a folder scan of ours.** The model and each part are named
+  * **Files, and the folders it may read.** The model and each part are named
     with the same flags `sd-cli` takes (`-m`, `--diffusion-model`, `--vae`,
-    `--llm`, `--t5xxl`, `--clip_l`, ...). `--model-dir` defaults to
-    `./models` under the working directory when absent; the launch points it
-    at an empty folder of the runtime's own, so a Library folder is never
-    scanned or written, and `--autodl` (downloads into that folder) is never
-    passed.
+    `--llm`, `--t5xxl`, `--clip_l`, ...). sd-server opens any other file only
+    under a model root (`--model-dir`, repeatable; `--lora-model-dir`;
+    `--hires-upscalers-dir`; `async_jobs.cpp` `allowed_dgl_path`). The first
+    `--model-dir` (sd-server's primary root) is an empty folder of the
+    runtime's own; each Library folder, as this node opens it, follows, so a
+    LoRA a request names can be read. A root is never written: sd-server
+    writes only under its output folder (`<working directory>/output`), and
+    `--autodl` (downloads into a root) is never passed.
   * **LoRAs are per request.** On the OpenAI-shaped route a prompt may carry
     `<sd_cpp_extra_args>{"lora": [{"path": ..., "multiplier": ...}]}`, parsed
-    WITHOUT a path resolver, so an absolute path is used as written. The
-    profile's stack therefore rides to the companion driver, which adds it to
-    each request (and refuses that tag in a person's own prompt).
+    WITHOUT a path resolver, so an absolute path is used as written, and read
+    only inside a model root. The profile's stack therefore rides to the
+    companion driver, which adds it to each request (and refuses that tag in
+    a person's own prompt).
   * **Releases**: tag `master-<n>-<sha>`, one to three a day, assets
     `sd-master-<sha>-bin-<platform>.zip` with a SHA-256 digest in the release
     API. Windows CUDA is built with CUDA 12.8.1 for compute capabilities
@@ -40,6 +45,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import re
 import struct
 import subprocess
@@ -94,9 +100,21 @@ SD_CPP_REPO = "leejet/stable-diffusion.cpp"
 
 _PROBE_TIMEOUT_SECONDS = 5.0
 _VERSION_TIMEOUT_SECONDS = 10.0
-#: The route that answers once the server listens, which is once the model is
-#: loaded (module docstring). Cheap: it reads the server's own state.
+#: The route that answers once the server listens. Cheap: it reads the
+#: server's own state. It does NOT mean the model is on the card (row 67a-4).
 READINESS_PATH = "/sdcpp/v1/models/status"
+#: Row 67a-4: the warm-up picture's route. sd-server's A1111-style route runs
+#: the same generation as the native job route (`generate_server_images`) but
+#: answers with the picture and keeps nothing; a native job is kept, picture
+#: included, for `--completed-ttl-seconds` (600 s) under an id made of the
+#: time and a counter.
+WARM_UP_PATH = "/sdapi/v1/txt2img"
+#: The smallest side sd-server takes (`/sdcpp/v1/capabilities` `limits`).
+WARM_UP_SIDE = 64
+_WARM_UP_CAPS_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
+#: The picture itself has no limit of its own: a large model from a slow disk
+#: loads in minutes, and the startup budget flags a load that runs on.
+_WARM_UP_TIMEOUT = httpx.Timeout(None, connect=5.0)
 
 _TAG_RE = re.compile(r"^master-(\d+)-([0-9a-f]+)$")
 _ASSET_RE = re.compile(r"^sd-master-[0-9a-f]+-bin-(?P<variant>.+)\.zip$")
@@ -189,6 +207,63 @@ def _gib(value: object) -> float | None:
     return float(value)
 
 
+def _inside(child: str, root: str) -> bool:
+    """Whether `child` lies in `root`, as this node spells both."""
+    here = os.path.normcase(os.path.normpath(child))
+    top = os.path.normcase(os.path.normpath(root))
+    try:
+        return os.path.commonpath([here, top]) == top
+    except ValueError:  # different drives, or one relative
+        return False
+
+
+def _mapping(value: object) -> dict[str, object]:
+    return value if isinstance(value, dict) else {}
+
+
+def _whole(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+async def _smallest_size(client: httpx.AsyncClient, url: str) -> tuple[int, int]:
+    """The smallest picture the loaded model takes: sd-server's own lower
+    limits, rounded up to the model's size multiple; `WARM_UP_SIDE` square
+    when it cannot be asked."""
+    width = height = WARM_UP_SIDE
+    multiple = 8
+    try:
+        response = await client.get(f"{url}/sdcpp/v1/capabilities", timeout=_WARM_UP_CAPS_TIMEOUT)
+        body = response.json() if response.is_success else {}
+    except (httpx.HTTPError, ValueError):
+        body = {}
+    if isinstance(body, dict):
+        limits = _mapping(body.get("limits"))
+        width = max(width, _whole(limits.get("min_width")) or 0)
+        height = max(height, _whole(limits.get("min_height")) or 0)
+        recipe = _mapping(_mapping(body.get("runtime")).get("runtime_recipe"))
+        multiple = _whole(recipe.get("size_multiple")) or multiple
+    return (math.ceil(width / multiple) * multiple, math.ceil(height / multiple) * multiple)
+
+
+def _answer_words(response: httpx.Response) -> str:
+    """sd-server's own words from an answer: `{"error": ...}`, or
+    `{"error": "server_error", "message": ...}`, else the start of the body."""
+    try:
+        body = response.json()
+    except ValueError:
+        return response.text[:300].strip()
+    if isinstance(body, dict):
+        message = body.get("message")
+        error = body.get("error")
+        if isinstance(message, str) and message:
+            return message[:300]
+        if isinstance(error, str) and error:
+            return error[:300]
+        if isinstance(error, dict) and isinstance(error.get("message"), str):
+            return str(error["message"])[:300]
+    return response.text[:300].strip()
+
+
 class SdCppAdapter(EngineAdapter):
     kind = EngineKind.sd_cpp
     binary_name = "sd-server"
@@ -222,6 +297,11 @@ class SdCppAdapter(EngineAdapter):
     #: A large model from a slow disk loads in minutes; past this the state
     #: stays `loading`, flagged, with a pointer at the output.
     startup_budget_seconds = 900.0
+    #: Row 67a-4: the weights reach the card at the first picture.
+    warms_up = True
+    warm_up_detail = (
+        "stable-diffusion.cpp loads the model at its first picture: making one small picture"
+    )
 
     #: Proven on CPU builds in CI only (row 67a); GPU builds await a measured run.
     experimental = True
@@ -328,8 +408,8 @@ class SdCppAdapter(EngineAdapter):
 
     def build_argv(self, spec: RuntimeSpec, binary: DiscoveredBinary, port: int) -> list[str]:
         """`sd-server` on loopback (or the declared host), the model and each
-        part by its own flag, every weight read before the port opens, and a
-        model folder of the runtime's own.
+        part by its own flag, every file read before the port opens, and its
+        model roots (`model_roots`).
 
         `spec` carries this node's paths (`_launch_spec` resolved `modelPath`
         and every slot). Flags the profile set follow; `extraArgs` come last,
@@ -349,7 +429,9 @@ class SdCppAdapter(EngineAdapter):
             if slot in _WEIGHT_SLOTS or not path:
                 continue
             argv += [slot_flag(slot), path]
-        argv += ["--eager-load", "--model-dir", str(self.model_dir(spec))]
+        argv.append("--eager-load")
+        for root in self.model_roots(spec):
+            argv += ["--model-dir", root]
         argv += _flag_argv(spec.flags or {})
         if spec.extraArgs:
             argv += list(spec.extraArgs)
@@ -366,10 +448,40 @@ class SdCppAdapter(EngineAdapter):
         whole = whole_checkpoint(path)
         return "--diffusion-model" if whole is False else "-m"
 
+    def model_roots(self, spec: RuntimeSpec) -> list[str]:
+        """sd-server's `--model-dir` roots, in order (row 67a-4, call 67a-C13).
+
+        1. The runtime's own empty folder (`model_dir`), first, because the
+           first root is sd-server's primary one: catalogue ids in it carry no
+           root prefix, and LoRA names in a `loras` folder in it are the
+           native route's plain names. Nothing is ever in it.
+        2. Each Library folder, as this node opens it: the same paths the
+           companion is handed as `imageLibraryFolders`, so the engine may
+           read exactly the folders the driver opens a request's LoRA in.
+        3. The folder of each profile LoRA that lies in none of them: one this
+           node opens from its own copy.
+
+        A root is read, never written (module docstring). Folders the agent
+        learns after the launch are roots from the next start.
+        """
+        from ..companions import library_folders_here
+
+        roots = [str(self.model_dir(spec))]
+        for _library, local in library_folders_here():
+            if local and local not in roots:
+                roots.append(local)
+        for entry in spec.loras or []:
+            if not entry.path or any(_inside(entry.path, root) for root in roots[1:]):
+                continue
+            folder = os.path.dirname(entry.path)
+            if folder and folder not in roots:
+                roots.append(folder)
+        return roots
+
     def model_dir(self, spec: RuntimeSpec) -> Path:
-        """An empty folder of the runtime's own for `--model-dir`: never a
-        Library folder (the Library is the home of every model file), and
-        never the default `./models` beside the binary."""
+        """An empty folder of the runtime's own, the first `--model-dir`:
+        never a Library folder (the Library is the home of every model file),
+        and never the default `./models` beside the binary."""
         folder = engine_root() / f"{self.kind.value}-model-dirs" / spec.name
         try:
             folder.mkdir(parents=True, exist_ok=True)
@@ -446,8 +558,9 @@ class SdCppAdapter(EngineAdapter):
         established: bool = False,
         headers: dict[str, str] | None = None,
     ) -> Readiness:
-        """`GET /sdcpp/v1/models/status`: any answer means the model is loaded,
-        because the server listens only after loading it. A refused connection
+        """`GET /sdcpp/v1/models/status`: any answer means the server listens.
+        It does not mean the model is on the card: the supervisor then runs
+        `warm_up` before it reports `ready` (row 67a-4). A refused connection
         is silence, which `interpret_readiness` reads as loading while the
         process lives."""
         del established, headers
@@ -465,6 +578,51 @@ class SdCppAdapter(EngineAdapter):
                 detail=f"{READINESS_PATH} returned {response.status_code}", reached=True
             )
         return Ready()
+
+    async def warm_up(self, base_url: str) -> str | None:
+        """One picture, 1 step, at the smallest size the model takes, waited
+        to its end: the weights reach the card at the first picture, so this
+        is the load (row 67a-4, call 67a-C14). None when a picture came back;
+        else what sd-server answered.
+
+        On `WARM_UP_PATH`, which keeps nothing once it answers (no job, no
+        output file); its answer is read for success and dropped."""
+        url = base_url.rstrip("/")
+        client = _probe_client()
+        width, height = await _smallest_size(client, url)
+        body = {
+            "prompt": "a plain grey square",
+            "steps": 1,
+            "width": width,
+            "height": height,
+            "batch_size": 1,
+            "seed": 1,
+        }
+        try:
+            response = await client.post(
+                f"{url}{WARM_UP_PATH}", json=body, timeout=_WARM_UP_TIMEOUT
+            )
+        except httpx.HTTPError as e:
+            return (
+                "stable-diffusion.cpp did not answer its first picture, which loads the model "
+                f"({type(e).__name__}: {e or 'no answer'})"
+            )
+        words = _answer_words(response)
+        if not response.is_success:
+            return (
+                f"stable-diffusion.cpp could not make its first picture, which loads the model: "
+                f"{response.status_code} {words}"
+            )
+        try:
+            images = response.json().get("images")
+        except (ValueError, AttributeError):
+            images = None
+        if not isinstance(images, list) or not images:
+            return (
+                "stable-diffusion.cpp answered its first picture with no picture, so the "
+                f"model may not have loaded: {words}"
+            )
+        return None
 
     # --- configuring ------------------------------------------------------
 
@@ -711,7 +869,9 @@ _SWITCHES = frozenset({"offloadToCpu", "vaeTiling"})
 
 #: How a slot id is spelled (recipe slot ids), and the flags no slot may
 #: become: those `build_argv` sets itself, `--autodl` (downloads into the
-#: model folder) and every curated flag, which has its own field.
+#: model roots), the folders sd-server may read or write besides its model
+#: roots (row 67a-4: a slot adds a file, never a folder it may open), and
+#: every curated flag, which has its own field.
 _SLOT_ID_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 _RESERVED_FLAGS = frozenset(
     {
@@ -721,6 +881,10 @@ _RESERVED_FLAGS = frozenset(
         "--eager-load",
         "--autodl",
         "--api-key",
+        "--lora-model-dir",
+        "--hires-upscalers-dir",
+        "--output-dir",
+        "--dgl-dir",
         *_FLAG_CLI.values(),
     }
 )

@@ -20,6 +20,7 @@ import logging
 import shutil
 import time
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -88,7 +89,12 @@ from .engines.acquisition import (
     Unavailable,
     engine_root,
 )
-from .engines.base import DiscoveredBinary, UntrustedBinaryError, with_engine_version
+from .engines.base import (
+    DiscoveredBinary,
+    NotAnswering,
+    UntrustedBinaryError,
+    with_engine_version,
+)
 from .engines.container_images import ImageInstaller, ImagePlan, ImageStore
 from .engines.devices import DeviceSnapshot, DevicesReader, detect_devices
 from .engines.host import detect_host
@@ -753,6 +759,10 @@ class RuntimeSupervisor:
         #: The run whose saved conversations were read back (or had none), by runtime.
         self._read_back: dict[str, _Run] = {}
         self._reading_back: dict[str, tuple[_Run, asyncio.Task[None]]] = {}
+        #: Row 67a-4: each runtime's warm-up, for the run it was made for.
+        self._warm_ups: dict[str, _WarmUp] = {}
+        #: The stops a failed warm-up started, kept until they end.
+        self._failing: set[asyncio.Task[None]] = set()
         self._last_sweep: float | None = None
         self._swept_with: disk_prompt_cache.Settings | None = None
         #: Slots per runtime, from the engine's last ready answer.
@@ -1919,6 +1929,62 @@ class RuntimeSupervisor:
         running = self._reading_back.pop(name, None)
         if running is not None and not running[1].done():
             running[1].cancel()
+        warm = self._warm_ups.pop(name, None)
+        if warm is not None and warm.task is not None and not warm.task.done():
+            warm.task.cancel()
+
+    def _warming_now(
+        self,
+        spec: RuntimeSpec,
+        sp: SupervisedProcess,
+        run: _Run,
+        adapter: EngineAdapter,
+        base: str,
+    ) -> Loading | NotAnswering | None:
+        """Row 67a-4: an engine whose model loads at its first piece of work
+        stays `loading` until that work is done (`EngineAdapter.warm_up`), once
+        per run. None once it succeeded. A failure ends the process as a failed
+        start (`SupervisedProcess.fail_start`), with the engine's own words and
+        what its output says."""
+        name = spec.name
+        warm = self._warm_ups.get(name)
+        if warm is None or warm.run != run:
+            if warm is not None and warm.task is not None and not warm.task.done():
+                warm.task.cancel()
+            task = asyncio.create_task(adapter.warm_up(base), name=f"warm-up:{name}")
+            self._warm_ups[name] = _WarmUp(run=run, task=task, started=time.perf_counter())
+            self._log.info("runtime %s: %s", name, adapter.warm_up_detail)
+            return Loading(detail=adapter.warm_up_detail)
+        if warm.done:
+            return None if warm.error is None else NotAnswering(detail=warm.error, reached=True)
+        running = warm.task
+        assert running is not None
+        if not running.done():
+            return Loading(detail=adapter.warm_up_detail)
+        warm.done = True
+        warm.task = None
+        seconds = time.perf_counter() - warm.started
+        try:
+            error = running.result()
+        except asyncio.CancelledError:
+            error = "the first piece of work was cancelled before it ended"
+        except Exception as exc:
+            self._log.exception("runtime %s: the warm-up raised", name)
+            error = f"the first piece of work failed: {type(exc).__name__}: {exc}"
+        if error is None:
+            self._log.info("runtime %s: warm-up done in %.1f s; ready", name, seconds)
+            return None
+        planner = self._planners.get(name)
+        tail = getattr(sp, "output_tail", "") or ""
+        explained = planner.explain_exit(1, tail) if planner is not None and tail else None
+        if explained and explained not in error:
+            error = f"{error}. {explained}"
+        warm.error = error
+        self._log.error("runtime %s: warm-up failed after %.1f s: %s", name, seconds, error)
+        stopping = asyncio.create_task(sp.fail_start(error), name=f"failed-start:{name}")
+        self._failing.add(stopping)
+        stopping.add_done_callback(self._failing.discard)
+        return NotAnswering(detail=error, reached=True)
 
     def _reading_back_now(
         self, spec: RuntimeSpec, sp: SupervisedProcess, run: _Run, adapter: EngineAdapter
@@ -2171,6 +2237,12 @@ class RuntimeSupervisor:
             process_alive=sp.pid is not None,
             elapsed_seconds=elapsed,
         )
+        if isinstance(outcome, Ready) and adapter.warms_up:
+            warming = self._warming_now(spec, sp, started_at, adapter, base)
+            if warming is not None:
+                outcome = interpret_readiness(
+                    adapter, warming, process_alive=True, elapsed_seconds=elapsed
+                )
         if isinstance(outcome, Ready):
             self._engine_slots[spec.name] = (
                 outcome.capabilities.parallelSlots if outcome.capabilities is not None else None
@@ -2220,6 +2292,18 @@ class RuntimeSupervisor:
 #: One run of a runtime's process: when it was spawned, and which spawn it was. The time
 #: alone does not tell two runs apart on Windows under Python 3.12 (15.6 ms ticks).
 _Run = tuple[datetime | None, int]
+
+
+@dataclass
+class _WarmUp:
+    """Row 67a-4: one run's warm-up: running (`task`), or done, with its
+    error if it failed."""
+
+    run: _Run
+    task: asyncio.Task[str | None] | None
+    started: float
+    done: bool = False
+    error: str | None = None
 
 
 def _run_of(sp: SupervisedProcess) -> _Run:

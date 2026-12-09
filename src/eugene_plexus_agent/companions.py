@@ -265,12 +265,21 @@ def set_library_folders(folders: Callable[[], Sequence[str]] | None) -> None:
     _library_folders = folders
 
 
+def library_folders_here() -> list[tuple[str, str]]:
+    """Each Library folder as the Library spells it, and the path this node
+    opens it by. Empty until the agent has read the folder list.
+
+    Row 67a-4: also stable-diffusion.cpp's model roots (`--model-dir`), so
+    the engine may read exactly the folders its companion opens a LoRA in."""
+    if _library_folders is None:
+        return []
+    resolve = _local_path or (lambda path: path)
+    return [(folder, resolve(folder)) for folder in _library_folders() if folder]
+
+
 def _folders_here() -> list[str] | None:
     """Each Library folder, a tab, and the path this node opens it by."""
-    if _library_folders is None:
-        return None
-    resolve = _local_path or (lambda path: path)
-    out = [f"{folder}\t{resolve(folder)}" for folder in _library_folders() if folder]
+    out = [f"{folder}\t{local}" for folder, local in library_folders_here()]
     return out or None
 
 

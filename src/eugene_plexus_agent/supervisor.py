@@ -670,6 +670,10 @@ class SupervisedProcess:
         reaps one. Without it a stop request and a crash are the same
         event to the loop, which on Windows they always were — a console
         event produces a non-zero exit code."""
+        self._failed_start: str | None = None
+        """Row 67a-4: why this spawn failed its start though it answered (an
+        image engine's warm-up), set by `fail_start`. The exit it causes is
+        a crash with this cause, whatever its exit code."""
 
         #: Row 13: this run's gateway has been drained (once per run).
         self._drained = False
@@ -1061,6 +1065,31 @@ class SupervisedProcess:
         proc = self._proc
         return proc.pid if proc is not None and proc.returncode is None else None
 
+    @property
+    def output_tail(self) -> str:
+        """The last lines the child wrote, as kept for explaining an exit."""
+        return "".join(self._output_tail)
+
+    async def fail_start(self, reason: str) -> None:
+        """Row 67a-4: end a child that answered but failed its first work (an
+        image engine's warm-up). It is reported `crashed` with `reason` as its
+        error, as a failed model load is: never ready, so not tried again by
+        itself. Nothing happens to a child that was ever ready or has gone."""
+        proc = self._proc
+        if proc is None or proc.returncode is not None or self._was_ready or self._stop_requested:
+            return
+        self._failed_start = reason
+        self._log.error("%s failed its start: %s", self.name, reason)
+        self._begin_tree_stop(proc)
+        if self._container is not None:
+            await self._stop_container(proc)
+        else:
+            with contextlib.suppress(ProcessLookupError):
+                process_signals.request_stop(proc, name=self.name, logger=self._log)
+            await self._escalate_if_still_alive(proc)
+        if self._tree_stop is not None:
+            await asyncio.shield(self._tree_stop)
+
     def observe_readiness(self, ready: bool) -> None:
         """Track useful uptime for this spawn, not time spent loading its model."""
         if ready:
@@ -1289,6 +1318,7 @@ class SupervisedProcess:
         self.spawns += 1
         self._drained = False
         self.last_error = None
+        self._failed_start = None
         if plan.on_spawn is not None:
             plan.on_spawn()
 
@@ -1318,6 +1348,8 @@ class SupervisedProcess:
                 with contextlib.suppress(asyncio.CancelledError, BaseException):
                     await reader_task
         self._proc = None
+        failed_start = self._failed_start
+        self._failed_start = None
 
         if self._stop_requested:
             self.state = ProcessState.exited
@@ -1326,7 +1358,7 @@ class SupervisedProcess:
         expected = self._expected_exit
         self._expected_exit = False
 
-        if return_code == 0 or expected:
+        if failed_start is None and (return_code == 0 or expected):
             # **`or expected` is the Windows half.** A child asked to stop
             # via a console event exits with the code for an interrupted
             # program, not 0 — rc=3 for CPython's KeyboardInterrupt path.
@@ -1349,7 +1381,11 @@ class SupervisedProcess:
             ):
                 self._consecutive_crashes = 0
             self._consecutive_crashes += 1
-            self.last_error = self._explain_exit(return_code) or (f"exited with code {return_code}")
+            self.last_error = (
+                failed_start
+                or self._explain_exit(return_code)
+                or (f"exited with code {return_code}")
+            )
             # **The explanation goes to the log, not only to the API.**
             # `_explain_exit` has existed since M0 and its answer has only
             # ever reached `Component.lastError` — so an engine adapter's

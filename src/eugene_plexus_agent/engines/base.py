@@ -381,6 +381,14 @@ class EngineAdapter(abc.ABC):
     #: still `loading` — see `Loading.past_budget`.
     startup_budget_seconds: float | None = None
 
+    #: Row 67a-4: whether the engine's model reaches memory only at its first
+    #: piece of work. Such an engine answers its readiness route at once, so
+    #: the supervisor runs `warm_up` once per process after that answer and
+    #: reports `loading` until it succeeds; a failure is a failed start.
+    warms_up: bool = False
+    #: What `loading` says while the warm-up runs.
+    warm_up_detail: str = "the engine is doing its first piece of work"
+
     #: Whether we install this engine (`managed`: fetch, verify, retain
     #: builds) or only discover what the operator installed (`manual`).
     #: A property of the engine, not of this host: llama.cpp ships
@@ -869,6 +877,13 @@ class EngineAdapter(abc.ABC):
         model stays resident for the life of the process. Adapters whose
         probes are already cheap ignore it.
         """
+
+    async def warm_up(self, base_url: str) -> str | None:
+        """Row 67a-4: the engine's first piece of work, run once per process
+        after it first answers (`warms_up`). None when it succeeded; else the
+        failure, in the engine's own words. Never raises for an engine's
+        answer. Engines that load before they answer do nothing here."""
+        return None
 
     # --- configuring ------------------------------------------------------
 
