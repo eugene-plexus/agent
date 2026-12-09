@@ -1529,6 +1529,17 @@
             ],
             "title": "Message",
             "description": "What the current phase is doing, for the progress dialog."
+          },
+          "profile": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelProfileSpec"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`DownloadSpec.profile`, kept until the model is in the Library\nand the profile is saved (row 67a-2).\n"
           }
         },
         "type": "object",
@@ -1710,6 +1721,30 @@
             ],
             "title": "Filename",
             "description": "Override the written name of the **single-file** case. Rarely\nwanted: the upstream name is what the operator recognises,\nwhat the library will call it, and what\n`Runtime.modelAlias` defaults to — plainly-named files are\nthe point. Rejected when `files` holds more than one entry,\nbecause renaming one shard of a set breaks the set.\n"
+          },
+          "keepFolders": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Keepfolders",
+            "description": "Write each file at its repo path under the destination\n(`unet/diffusion_pytorch_model.safetensors`), not by its name\nalone (row 67a-2). For a folder layout whose parts share names\n(a diffusers folder: a `config.json` in every subfolder), which\n`CatalogueCandidate.keepFolders` says. Off, two files with one\nname are refused before a byte moves, naming both.\n",
+            "default": false
+          },
+          "profile": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelProfileSpec"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A profile to save for the model this download becomes, once it\nis in the Library (row 67a-2): how an image model gets a part\nthe Library already holds in another folder\n(`CatalogueCompanionPlan.downloads`). Saved with the same checks\nas `POST /v1/models/{id}/profiles`; a profile of that name\nalready on the model is kept unchanged. A failure to save it is\nthe download's `message`, never a failed download.\n"
           }
         },
         "type": "object",
@@ -3157,6 +3192,228 @@
         ],
         "title": "ModelProfile",
         "description": "A saved profile, as stored: the spec plus server-owned\nidentifiers and timestamps."
+      },
+      "ModelProfileSpec": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Name",
+            "description": "Operator-supplied label, unique per model — \"long context\",\n\"cpu only\", \"gpu 1\". Names rather than numbers because the\nreason a profile exists is the thing worth remembering about\nit.\n"
+          },
+          "default": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default",
+            "description": "The profile offered first when launching this model.\nIts maxTokens, temperature, topP, topK and minP also supply\nomitted generation parameters at the gateway, without\nrestarting an existing runtime. Explicit request values\nalways win.\nSetting it clears the flag on whichever profile held it; the\nfirst profile saved for a model gets it whether it asks or\nnot.\n",
+            "default": false
+          },
+          "authorSampling": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Authorsampling",
+            "description": "Use the model author's sampling where this default profile\nand the request set none. Absent means true, including for\nstored profiles; no storage migration is needed. Author\nvalues also apply when the model has no profile. False skips\nauthor values, so the gateway uses its own defaults where\nthe request and profile set none.\n",
+            "default": true
+          },
+          "maxTokens": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Maxtokens",
+            "description": "Maximum output tokens when the request omits a limit. Absent uses the gateway default."
+          },
+          "temperature": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 2.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Temperature",
+            "description": "Sampling temperature when omitted by the caller. Zero is an explicit value."
+          },
+          "topP": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Topp",
+            "description": "Nucleus sampling cutoff when omitted by the caller. Absent uses enabled author values, then the gateway default."
+          },
+          "topK": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Topk",
+            "description": "Sample from only the K most likely tokens when omitted by\nthe caller; 0 disables the cut. Absent uses enabled author\nvalues, then the gateway default.\n"
+          },
+          "minP": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Minp",
+            "description": "Discard tokens less likely than this fraction of the most\nlikely token when omitted by the caller. Absent uses enabled\nauthor values, then the gateway default.\n"
+          },
+          "engine": {
+            "$ref": "#/components/schemas/EngineKind",
+            "description": "Which engine these flags are written for. Flags are not\nportable between engines, so a profile is only ever offered\nfor the engine it names — and a model whose format no\ninstalled engine can load has nowhere to use one at all. The\nengine side of that answer is\n`EngineDescriptor.modelFormats` on the agent.\n"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProfileMode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What to start the model as: `auto` (absent means the same) lets\nthe agent read the file's header, which\n`capabilities.embedding` and `capabilities.rerank` on the model\npredict; `chat`, `embedding` and `reranking` are the person's\noverride for a file whose header misleads. Copied onto\n`RuntimeSpec.mode` verbatim, and spelled the same on purpose.\nOnly a llama.cpp profile acts on the last two.\n"
+          },
+          "flags": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Flags",
+            "description": "Curated engine flags, keyed by the field names in the\nadapter's `flagSchema` — context size, GPU layers, batch\nsize, parallel slots. Copied onto `RuntimeSpec.flags`\nverbatim.\n\nStrata's keys are `speedProjection` (`SpeedProjectionMode`),\n`gpus` (`StrataGpuSelection`) and `layerSplit`\n(`StrataLayerSplit`). Preparation uses the same choices in\n`PreparationIntent`, with defaults off, automatic single-card\nselection and auto boundaries. Omitted profile flags preserve\nthe prepared configuration's values. The projection changes\nanswers when on and is experimental. A saved profile is intent,\nnot evidence of the applied launch.\n\n**Stored, not validated.** The validator is the agent's\nadapter schema, at runtime-creation time. A profile is\nallowed to be wrong; the runtime that uses it is not, and\nthat is where an unknown key becomes a 400. Validating in\nboth places would mean two copies of engine knowledge and\none of them going stale.\n"
+          },
+          "extraArgs": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Extraargs",
+            "description": "Verbatim extra arguments, for the long tail a curated\nsurface always misses. `--lora` lives here, which is why\nadapters are not modelled as their own thing yet.\n"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "description": "Extra environment for the engine process. This is where\n`CUDA_VISIBLE_DEVICES` goes, and therefore where the\ntwo-replicas-on-two-GPUs case comes from: the same profile\ntwice with a different device pinned. It is also the\nstrongest argument for profiles being plural.\n"
+          },
+          "slots": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/ImageSlotFiles1"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Slots",
+            "description": "For an image model (row 67a): the file the person chose for each\nslot, over the automatic one (`ImageModelDetail.slots`). A slot\nnot named keeps the automatic file. Several profiles of one\nmodel are several combinations (\"FLUX klein + my VAE\"). Copied\nonto `RuntimeSpec.slots` with the automatic files filled in.\nStored, not validated: the engine checks a combination when it\nloads, and its refusal is shown.\n"
+          },
+          "loras": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/LoraStackEntry"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Loras",
+            "description": "For an image model (row 67a): the LoRAs applied to every image\nthis profile makes, in order, each with its weight. Any length.\nCopied onto `RuntimeSpec.loras` verbatim.\n"
+          },
+          "notes": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Notes",
+            "description": "Free text from the operator. Tuning a model is empirical and\nthe reasoning evaporates — \"OOMs above 24 layers on the\n3090\" is worth more later than the flag value it explains.\n"
+          },
+          "builtBy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProfileBuiltBy"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The settings builder's record, for a profile it wrote\n(`docs/design/profile-builder.md` §6). **The one field a\nreplace does not replace by omission:** absent from a `PUT`\nbody keeps the stored record, and only an explicit `null`\nclears it. It is a record of a past measurement rather than\na setting, and every edit path that writes a whole profile\nwould otherwise drop it on the first edit -- where the\ndesign says an edited profile's numbers are labelled, not\ndeleted.\n"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "engine"
+        ],
+        "title": "ModelProfileSpec",
+        "description": "Declarative half of a profile — launch settings and generation\ndefaults for one model. Used for create and replace bodies.\n\nLaunch field names match `RuntimeSpec`, on purpose:\ncomposing a profile into a runtime declaration is a copy, not a\ntranslation, which is what lets the launch flow live in the\ncaller and keep this component free of engine knowledge."
       },
       "ModelStatus": {
         "type": "string",
