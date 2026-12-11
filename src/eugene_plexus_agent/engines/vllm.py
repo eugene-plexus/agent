@@ -1,15 +1,22 @@
-"""vLLM adapter — drives the operator's own `vllm serve`, or its official image.
+"""vLLM adapter — drives the operator's own `vllm serve`, its official image,
+or (row 73, Linux) the vLLM Eugene installed in a private environment.
+
+**Row 73:** on Linux Eugene does install vLLM's Python environment
+(`vllm_managed.py`): a pinned, checked `uv` makes it with uv's own Python and
+installs the vLLM version this release pins. What follows about not
+installing it is still true everywhere else, and of "My own vLLM".
 
 **Row 42:** the agent does pull vLLM's official container image (by
 digest, as an install with progress) and runs it with Docker or Podman
 (`vllm_container.py`, `container_images.py`); the same `serve` arguments
 (`_serve_args`) go to both. What follows is about the Python environment.
 
-We never install vLLM's Python environment. Its unit of installation is a Python environment
-(an interpreter of a version we do not control, several GB per copy,
-three of six targets on a non-default package index, Apple silicon on a
-separate project entirely, and no single digest that verifies the
-result), so `install_policy` is `manual`, permanently and on every host.
+Before row 73 we never installed vLLM's Python environment. Its unit of
+installation is a Python environment (an interpreter of a version we do
+not control, several GB per copy, three of six targets on a non-default
+package index, Apple silicon on a separate project entirely, and no single
+digest that verifies the result), so `install_policy` was `manual` on
+every host; it still is off Linux.
 What this adapter adds is the half that makes *driving* it respectable
 rather than a shrug: discovery that finds the operator's venv through an
 install-wide config path, a refusal that names the exact install command
@@ -190,8 +197,15 @@ class VllmAdapter(EngineAdapter):
     answers_while_loading = False
     startup_budget_seconds = STARTUP_BUDGET_SECONDS
 
-    install_policy = Policy.manual
     configured_binary_key = "vllmBinary"
+
+    @property
+    def install_policy(self) -> Policy:  # type: ignore[override]
+        """Row 73: managed on Linux, where Eugene installs vLLM into a private
+        Python environment; manual everywhere else."""
+        from . import vllm_managed
+
+        return Policy.managed if vllm_managed.offered_here() else Policy.manual
 
     # --- discovery --------------------------------------------------------
 
@@ -292,10 +306,9 @@ class VllmAdapter(EngineAdapter):
     def declaration_problem(self, spec: RuntimeSpec) -> str | None:
         flags = spec.flags or {}
         source = flags.get(vllm_container.KEY_SOURCE)
-        if source not in (None, vllm_container.SOURCE_CONTAINER, vllm_container.SOURCE_BINARY):
+        if source not in (None, *SOURCES):
             return (
-                f"Run vLLM from (source) is {vllm_container.SOURCE_CONTAINER!r} or "
-                f"{vllm_container.SOURCE_BINARY!r}, not {source!r}"
+                f"Run vLLM from (source) is {', '.join(repr(s) for s in SOURCES)}, not {source!r}"
             )
         shm = flags.get(vllm_container.KEY_SHM)
         if shm is not None and (
@@ -952,6 +965,10 @@ def manual_install_for(host: HostAccelerator) -> ManualInstall:
 # Curated flags
 # --------------------------------------------------------------------------- #
 
+#: Row 73: where a vLLM runtime runs from (`source`).
+SOURCE_MANAGED = "managed"
+SOURCES = (SOURCE_MANAGED, vllm_container.SOURCE_CONTAINER, vllm_container.SOURCE_BINARY)
+
 _CATEGORIES = {
     "speculation": "Speculative decoding",
     "memory": "Memory and context",
@@ -1030,19 +1047,23 @@ _FLAG_FIELDS: list[ConfigField] = [
         key=vllm_container.KEY_SOURCE,
         label="Run vLLM from",
         description=(
-            "Choose the official container image or your own vLLM.\n\n"
-            "The container image is pulled on this machine's Engines page and runs with "
-            "Docker or Podman. The container gets the model's folder, read only, and a "
-            "cache of its own; nothing else on this machine. Your own vLLM is the program "
-            "in `vllmBinary`, or this runtime's `binary`."
+            "Choose the vLLM Eugene installed, the official container image or your own "
+            "vLLM.\n\n"
+            "Installed by Eugene is the vLLM installed on this machine's Engines page "
+            "(Linux), in its own Python environment. The container image is pulled on "
+            "the Engines page and runs with Docker or Podman. The container gets the "
+            "model's folder, read only, and a cache of its own; nothing else on this "
+            "machine. Your own vLLM is the program in `vllmBinary`, or this runtime's "
+            "`binary`."
         ),
         category="container",
         valueType=ConfigValueType.enum,
-        enumValues=[vllm_container.SOURCE_CONTAINER, vllm_container.SOURCE_BINARY],
-        enumLabels=["Official container image", "My own vLLM"],
+        enumValues=list(SOURCES),
+        enumLabels=["Installed by Eugene", "Official container image", "My own vLLM"],
         unsetMeans=(
-            "The container image when it is pulled on this machine and no vLLM program "
-            "is set (`vllmBinary`, or this runtime's `binary`); otherwise your own vLLM."
+            "Your own vLLM when a vLLM program is set (`vllmBinary`, or this runtime's "
+            "`binary`); otherwise the vLLM Eugene installed, when there is one; otherwise "
+            "the container image when it is pulled on this machine; otherwise your own vLLM."
         ),
         requiresRestart=True,
     ),
@@ -1321,12 +1342,11 @@ _FLAG_FIELDS: list[ConfigField] = [
 _EXIT_EXPLANATIONS: tuple[tuple[str, str], ...] = (
     (
         "Failed to find C compiler",
-        "vLLM died because this host has no C compiler. Triton compiles a "
-        "small CPython extension the first time it runs, so vLLM needs a "
-        "toolchain at *run* time even though `pip install` did not: "
-        "`apt install build-essential` (or set CC). A host that has "
-        "already run this engine once has the compiled result cached and "
-        "does not need one.",
+        "vLLM died because it found no C compiler. Triton compiles a small "
+        "CPython extension the first time it runs, so vLLM needs one at run "
+        "time. Install a C compiler with this machine's package manager, then "
+        "set C compiler for vLLM (`vllmCCompiler`) on this machine's Engines "
+        "page or in its Config: Eugene passes it as CC.",
     ),
     (
         "Python.h: No such file or directory",

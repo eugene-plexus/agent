@@ -81,6 +81,7 @@ from .engines import (
     same_answer,
     speculation,
     vllm_container,
+    vllm_managed,
 )
 from .engines.acquisition import (
     AcquisitionError,
@@ -99,7 +100,7 @@ from .engines.base import (
 from .engines.container_images import ImageInstaller, ImagePlan, ImageStore
 from .engines.devices import DeviceSnapshot, DevicesReader, detect_devices
 from .engines.host import detect_host
-from .engines.vllm import VllmAdapter, container_long_flags
+from .engines.vllm import SOURCE_MANAGED, VllmAdapter, container_long_flags
 from .library_folders import RulesProvider, effective_rules
 from .model_copies import resolve_local_path
 from .model_paths import PathRule, rules_from_config
@@ -281,10 +282,7 @@ class _RuntimePlanner:
         if isinstance(self._adapter, VllmAdapter) and self._runs_in_container():
             return self._plan_container()
         try:
-            binary = self._adapter.resolve_binary(
-                self.spec,
-                configured=_configured_binary(self._adapter, self._get_config),
-            )
+            binary = self._resolve_binary()
         except EngineUnavailableError as e:
             if isinstance(self._adapter, VllmAdapter) and not isinstance(e, UntrustedBinaryError):
                 raise SpawnPlanError(f"{e}. {_CONTAINER_HINT}") from e
@@ -372,6 +370,17 @@ class _RuntimePlanner:
             env[same_answer.VLLM_ENV] = str(
                 int((launch_spec.flags or {}).get(same_answer.KEY) is True)
             )
+        if launch_spec.engine is EngineKind.vllm:
+            # Row 73 (call 73-C1): the C compiler the person pointed Eugene at,
+            # as the value in effect; the runtime's own `env` still wins.
+            compiler = self._get_config(vllm_managed.CONFIG_COMPILER) if self._get_config else None
+            if isinstance(compiler, str) and compiler.strip():
+                problem = vllm_managed.compiler_problem(compiler.strip())
+                if problem is not None:
+                    raise SpawnPlanError(
+                        f"{problem} Set C compiler for vLLM on this machine's Engines page."
+                    )
+                env["CC"] = compiler.strip()
         if launch_spec.env:
             env.update({k: str(v) for k, v in launch_spec.env.items()})
         # Run as Eugene's own account, the engine finds programs only in
@@ -432,20 +441,51 @@ class _RuntimePlanner:
     def _runs_in_container(self) -> bool:
         """Row 42: whether this vLLM runtime runs from the container image.
 
-        The profile's `source` when it says; unset, the image when it is
-        pulled here, the container runtime can be used and no vLLM program is
-        set (`vllmBinary`, or this runtime's `binary`), else the owner's own
-        vLLM (`VllmAdapter` flag `source`, `unsetMeans`)."""
+        The profile's `source` when it says; unset, the owner's own vLLM when
+        a vLLM program is set (`vllmBinary`, or this runtime's `binary`), then
+        the vLLM Eugene installed (row 73), then the image when it is pulled
+        here and the container runtime can be used, else the owner's own vLLM
+        (`VllmAdapter` flag `source`, `unsetMeans`)."""
         source = (self.spec.flags or {}).get(vllm_container.KEY_SOURCE)
         if source == vllm_container.SOURCE_CONTAINER:
             return True
-        if source == vllm_container.SOURCE_BINARY:
+        if source in (vllm_container.SOURCE_BINARY, SOURCE_MANAGED):
             return False
         if self.spec.binary or _configured_binary(self._adapter, self._get_config):
+            return False
+        if self._adapter.managed_store().current() is not None:
             return False
         if self._data_dir is None or ImageStore(engine_root()).current() is None:
             return False
         return container_runtime.current().usable
+
+    def _resolve_binary(self) -> DiscoveredBinary:
+        """The program this native runtime starts. For vLLM (row 73) the
+        profile's `source` decides: `managed` is only the vLLM Eugene
+        installed, and `binary` (My own vLLM) never is."""
+        configured = _configured_binary(self._adapter, self._get_config)
+        if not isinstance(self._adapter, VllmAdapter):
+            return self._adapter.resolve_binary(self.spec, configured=configured)
+        source = (self.spec.flags or {}).get(vllm_container.KEY_SOURCE)
+        if source == SOURCE_MANAGED:
+            own = self._adapter.managed_store().current(runtime=self.spec.name)
+            if own is None:
+                raise EngineUnavailableError(
+                    "This model runs the vLLM Eugene installs, and none is installed on this "
+                    "machine. Install vLLM on this machine's Engines page"
+                )
+            return DiscoveredBinary(
+                path=self._adapter.trusted(own.binary), origin=Origin.managed, version=own.version
+            )
+        if source == vllm_container.SOURCE_BINARY and not self.spec.binary and not configured:
+            found = shutil.which(self._adapter.binary_name)
+            if found is None:
+                raise EngineUnavailableError(
+                    "This model runs your own vLLM, and none is set: set `vllmBinary` in this "
+                    "machine's Config, or `binary` on this runtime"
+                )
+            return self._adapter.describe(Path(found), Origin.path)
+        return self._adapter.resolve_binary(self.spec, configured=configured)
 
     def _plan_container(self) -> SpawnPlan:
         """`docker run` (or `podman run`) in the foreground, the image's `vllm
@@ -2384,12 +2424,62 @@ def _same_file_name(opened: str, declared: str) -> bool:
 _INSTALLERS: dict[EngineKind, EngineInstaller] = {}
 
 
+#: Row 73: the managed vLLM install, beside the image pull (`_INSTALLERS`).
+_VLLM_MANAGED: list[vllm_managed.VllmInstaller] = []
+
+
+def vllm_installers() -> list[EngineInstaller]:
+    """Every vLLM installer this process made: the image pull and the managed
+    install (row 73)."""
+    found: list[EngineInstaller] = list(_VLLM_MANAGED)
+    image = _INSTALLERS.get(EngineKind.vllm)
+    if image is not None:
+        found.append(image)
+    return found
+
+
+def _managed_vllm_installer(get_config: ConfigGetter | None) -> vllm_managed.VllmInstaller:
+    if not _VLLM_MANAGED:
+        adapter = adapter_for(EngineKind.vllm)
+        assert adapter is not None
+        _VLLM_MANAGED.append(
+            vllm_managed.VllmInstaller(
+                adapter.managed_store(), root=engine_root(), get_config=get_config
+            )
+        )
+    installer = _VLLM_MANAGED[0]
+    if get_config is not None:
+        installer.get_config = get_config
+    return installer
+
+
 def installer_for(
-    kind: EngineKind, get_config: ConfigGetter | None = None
+    kind: EngineKind, get_config: ConfigGetter | None = None, *, variant: str | None = None
 ) -> EngineInstaller | None:
+    """The installer for `kind`. vLLM has two (row 73): `variant` `container`
+    is the image pull, `managed` the private environment; with no variant,
+    the one running, else the one started last, else the managed one where
+    it is offered."""
     adapter = adapter_for(kind)
     if adapter is None:
         return None
+    if kind is EngineKind.vllm and variant != CONTAINER_VARIANT:
+        if variant == vllm_managed.VARIANT:
+            return _managed_vllm_installer(get_config)
+        made = vllm_installers()
+        running = [i for i in made if i.running]
+        if running:
+            return running[0]
+        started = [(i.snapshot(), i) for i in made if i.snapshot() is not None]
+        if started:
+            return max(
+                started,
+                key=lambda pair: (
+                    pair[0].startedAt.timestamp() if pair[0] and pair[0].startedAt else 0.0
+                ),
+            )[1]
+        if vllm_managed.offered_here():
+            return _managed_vllm_installer(get_config)
     existing = _INSTALLERS.get(kind)
     if existing is not None and kind is EngineKind.strata and get_config is not None:
         existing.finish_note = _strata_finish_note(get_config)
@@ -2421,9 +2511,10 @@ def _strata_finish_note(get_config: ConfigGetter) -> Callable[[], str | None]:
 
 async def close_installers() -> None:
     """Cancel anything in flight at shutdown."""
-    for installer in list(_INSTALLERS.values()):
+    for installer in [*_INSTALLERS.values(), *_VLLM_MANAGED]:
         await installer.aclose()
     _INSTALLERS.clear()
+    _VLLM_MANAGED.clear()
 
 
 #: Builds to fetch again, beside the managed builds (row 8, R8-ENGINES-COPY).
@@ -2468,7 +2559,7 @@ async def refetch_listed_builds() -> list[str]:
         plan = await asyncio.to_thread(plan_for, kind, version=version, variant=variant)
         if isinstance(plan, Unavailable) and version is not None:
             plan = await asyncio.to_thread(plan_for, kind)
-        if isinstance(plan, Unavailable | ImagePlan):
+        if isinstance(plan, Unavailable | ImagePlan | vllm_managed.VllmPlan):
             why = plan.reason if isinstance(plan, Unavailable) else "not a build"
             log.warning("%s %s was not fetched again: %s", kind.value, version or "", why)
             remaining.append(entry)
@@ -2524,7 +2615,8 @@ def plan_for(
     host: HostAccelerator | None = None,
     variant: str | None = None,
     get_config: ConfigGetter | None = None,
-) -> AcquisitionPlan | ImagePlan | Unavailable:
+    compiler: str | None = None,
+) -> AcquisitionPlan | ImagePlan | vllm_managed.VllmPlan | Unavailable:
     """What we would fetch for this host, or why we cannot.
 
     A `manual` engine is always `Unavailable`, on every host, and the
@@ -2547,6 +2639,16 @@ def plan_for(
     adapter = adapter_for(kind)
     if kind is EngineKind.vllm and variant == CONTAINER_VARIANT:
         return container_plan(detected, get_config)
+    if kind is EngineKind.vllm and vllm_managed.offered_here():
+        # Row 73: vLLM in a private Python environment, on Linux.
+        if variant not in (None, vllm_managed.VARIANT):
+            return Unavailable(
+                reason=f"vLLM installs as {vllm_managed.VARIANT!r} or {CONTAINER_VARIANT!r}, "
+                f"not {variant!r}."
+            )
+        return vllm_managed.plan(
+            detected, version=version, get_config=get_config, compiler=compiler
+        )
     if kind is EngineKind.strata:
         from .engines.strata_install import plan
 
@@ -2629,7 +2731,36 @@ def _container_for_engine(
     )
 
 
-def _acquisition_for(kind: EngineKind, host: HostAccelerator) -> EngineAcquisition:
+def _vllm_acquisition(host: HostAccelerator, get_config: ConfigGetter | None) -> EngineAcquisition:
+    """Row 73: the managed vLLM offer on Linux. The C compiler is reported
+    whether or not one is found: the page asks for it when it is absent, and
+    the install route refuses without one."""
+    offer = vllm_managed.plan(host, version=None, get_config=get_config, require_compiler=False)
+    compiler = vllm_managed.find_compiler(get_config)
+    pinned = vllm_managed.pins().vllm
+    if isinstance(offer, Unavailable):
+        return EngineAcquisition(
+            policy=Policy.managed,
+            installable=False,
+            reason=offer.reason,
+            detected=host,
+            latestVersion=pinned,
+            cCompiler=compiler,
+        )
+    return EngineAcquisition(
+        policy=Policy.managed,
+        installable=True,
+        variant=offer.variant,
+        reason=vllm_managed.offer_note(offer.recipe, offer.version),
+        detected=host,
+        latestVersion=pinned,
+        cCompiler=compiler,
+    )
+
+
+def _acquisition_for(
+    kind: EngineKind, host: HostAccelerator, get_config: ConfigGetter | None = None
+) -> EngineAcquisition:
     """The acquisition half of an `EngineDescriptor`.
 
     Never raises and never blocks on the network beyond the release cache:
@@ -2656,6 +2787,9 @@ def _acquisition_for(kind: EngineKind, host: HostAccelerator) -> EngineAcquisiti
             manualInstall=manual,
             detected=detected,
         )
+
+    if kind is EngineKind.vllm:
+        return _vllm_acquisition(detected, get_config)
 
     latest: Release | None = None
     checked_at: datetime | None = None
@@ -2734,6 +2868,10 @@ def _managed_for(adapter: EngineAdapter) -> ManagedEngine | None:
             if entry.version in on_disk
         ]
         or None,
+        # Row 73: what the install recorded of its Python environment.
+        python=vllm_managed.read_python(current.directory)
+        if adapter.kind is EngineKind.vllm
+        else None,
     )
 
 
@@ -2774,7 +2912,7 @@ def describe_engines(
     out: list[EngineDescriptor] = []
     for kind, adapter in ADAPTERS.items():
         fit = adapter.fit_model_here(read)
-        acquisition = _acquisition_for(kind, host)
+        acquisition = _acquisition_for(kind, host, get_config)
         managed = _managed_for(adapter)
         container = _container_for_engine(host, get_config) if kind is EngineKind.vllm else None
 

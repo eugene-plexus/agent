@@ -22,6 +22,13 @@ written just before its start, and a resumed rollout checks it again).
 
 The state is saved (`engine-rollouts.json` beside the agent's config): an
 agent restart resumes it.
+
+**vLLM (row 73)** is rolled out the same way, on the vLLM Eugene installed:
+it has no speed or answers instrument here, so its check is R13-CHECK-2's,
+starting each model on the new version and asking it for four tokens. A
+version that cannot load a model, crashes or answers with an error keeps
+that model on the version in use. Runtimes that run vLLM's container or the
+owner's own vLLM are not moved.
 """
 
 from __future__ import annotations
@@ -94,6 +101,10 @@ QUALITY_CHUNKS = 2
 SAME_SPEED = 0.01
 #: Same answers: at least this share of the same top token, less its error.
 SAME_ANSWERS = 99.0
+#: Engines whose managed builds a rollout moves to (row 73 adds vLLM).
+ROLLED_OUT = frozenset({EngineKind.llama_cpp, EngineKind.vllm})
+#: Why a vLLM model is not measured: it is checked by starting it.
+VLLM_UNMEASURED = "vLLM is checked by starting the model on the new version"
 TERMINAL = frozenset(
     {
         EngineRolloutState.done,
@@ -468,9 +479,11 @@ class EngineRollouts:
     # --- changing ----------------------------------------------------------
 
     async def start(self, engine: EngineKind, body: EngineRolloutRequest | None) -> EngineRollout:
-        if engine is not EngineKind.llama_cpp:
+        if engine not in ROLLED_OUT:
             raise RolloutError(
-                f"Checked updates are for llama.cpp; {engine.value} switches when it installs.", 422
+                f"Checked updates are for llama.cpp and vLLM; {engine.value} switches when it "
+                "installs.",
+                422,
             )
         if self.running(engine):
             raise RolloutError(f"An update of {engine.value} is already running on this node.")
@@ -670,13 +683,20 @@ class EngineRollouts:
 
         if any(b.version == rollout.version for b in self.store_for(engine).list_builds()):
             return True
-        installer = installer_for(engine)
+        get_config = self._state().get_config
+        installer = installer_for(
+            engine,
+            get_config,
+            variant="managed" if engine is EngineKind.vllm else None,
+        )
         assert installer is not None
         self._set(
             rollout, state=EngineRolloutState.installing, message=f"Getting {rollout.version}."
         )
         if not installer.running:
-            plan = await asyncio.to_thread(plan_for, engine, version=rollout.version)
+            plan = await asyncio.to_thread(
+                plan_for, engine, version=rollout.version, get_config=get_config
+            )
             reason = getattr(plan, "reason", None)
             if reason is not None:
                 self._end(rollout, EngineRolloutState.failed, f"{rollout.version}: {reason}")
@@ -717,7 +737,8 @@ class EngineRollouts:
 
     def _targets(self, engine: EngineKind, version: str) -> list[str]:
         """This node's runtimes of `engine` on a managed build (not those with
-        their own `binary`), serving now, and not on `version` already."""
+        their own `binary`), serving now, and not on `version` already. For
+        vLLM, not one in its container or on the owner's own vLLM (row 73)."""
         names: list[str] = []
         for spec in self._state().list_runtime_specs():
             if spec.engine is not engine or spec.binary:
@@ -725,10 +746,27 @@ class EngineRollouts:
             view = self._view(spec)
             if view is None or view.status is not RuntimeStatus.ready:
                 continue
+            if engine is EngineKind.vllm and not self._on_managed_vllm(spec, view):
+                continue
             if view.engineVersion == version:
                 continue
             names.append(spec.name)
         return names
+
+    def _on_managed_vllm(self, spec: RuntimeSpec, view: Runtime) -> bool:
+        """Row 73: whether this vLLM runtime runs the vLLM Eugene installed."""
+        from .engines.vllm import SOURCE_MANAGED
+
+        if getattr(view, "container", None) is not None:
+            return False
+        source = (spec.flags or {}).get("source")
+        if source == SOURCE_MANAGED:
+            return True
+        if source is not None:
+            return False
+        get_config = getattr(self._state(), "get_config", None)
+        configured = get_config("vllmBinary") if callable(get_config) else None
+        return not (isinstance(configured, str) and configured.strip())
 
     async def _ask(self, engine: EngineKind, rollout: EngineRollout) -> EngineRolloutChoice:
         """`switch: ask` waits here for the person's answer; `auto` does not."""
@@ -807,7 +845,9 @@ class EngineRollouts:
                 or (view.otherCopies or 0) >= 1
                 or (view.idleFor or 0) >= MEASURE_IDLE_SECONDS
             )
-            if old is None:
+            if spec.engine is EngineKind.vllm:
+                skip.append(VLLM_UNMEASURED)
+            elif old is None:
                 skip.append("there is no old build to compare with")
             elif measured >= CHECK_MODELS:
                 skip.append(f"{CHECK_MODELS} models were measured already")
@@ -1033,19 +1073,34 @@ class EngineRollouts:
             await asyncio.sleep(self.poll_seconds)
 
     async def _probe(self, view: Runtime) -> str | None:
-        """Whether a ready engine answers: four tokens from `/completion`. A
-        search model (embeddings, reranking) is ready when it is loaded."""
+        """Whether a ready engine answers: four tokens from `/completion`
+        (llama.cpp) or `/v1/completions` (vLLM, row 73). A search model
+        (embeddings, reranking) is ready when it is loaded."""
         capabilities = view.capabilities
         if capabilities is not None and (capabilities.embeddings or capabilities.reranking):
             return None
         if view.url is None:
             return None
         client = shared_internal_client("engine-check", timeout=60.0)
+        base = str(view.url).rstrip("/")
         try:
-            answer = await client.post(
-                f"{str(view.url).rstrip('/')}/completion",
-                json={"prompt": "Hello", "n_predict": 4, "temperature": 0},
-            )
+            if view.engine is EngineKind.vllm:
+                from .engines.base import default_model_alias
+
+                answer = await client.post(
+                    f"{base}/v1/completions",
+                    json={
+                        "model": view.modelAlias or default_model_alias(view.modelPath),
+                        "prompt": "Hello",
+                        "max_tokens": 4,
+                        "temperature": 0,
+                    },
+                )
+            else:
+                answer = await client.post(
+                    f"{base}/completion",
+                    json={"prompt": "Hello", "n_predict": 4, "temperature": 0},
+                )
         except Exception as exc:
             return f"it did not answer: {exc}"
         if answer.status_code >= 400:
@@ -1076,6 +1131,16 @@ class EngineRollouts:
         old = rollout.from_ or "the build in use"
         if moved or not held:
             store.set_in_use(rollout.version)
+            if rollout.engine is EngineKind.vllm:
+                # Row 73: 10 to 15 GB a copy. The previous version stays only
+                # while `vllmKeepPrevious` is on.
+                from .engines import vllm_managed
+
+                get_config = getattr(self._state(), "get_config", None)
+                keep = (
+                    get_config(vllm_managed.CONFIG_KEEP_PREVIOUS) if callable(get_config) else None
+                )
+                vllm_managed.prune(store, keep_previous=keep is not False)
             message = f"{rollout.version} is in use."
             if held:
                 names = ", ".join(r.name for r in held)

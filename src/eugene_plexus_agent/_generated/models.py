@@ -3964,19 +3964,22 @@ class EngineRollout(BaseModel):
 class Policy(StrEnum):
     """
     Whether this engine is one we install at all. A property of
-    the engine, not of this host.
+    the engine and the operating system, not of this machine's
+    cards.
 
     * `managed` — we fetch, verify and retain builds of it.
       llama.cpp, which ships prebuilt release assets with
-      per-asset digests.
+      per-asset digests. vLLM on Linux (row 73): Eugene fetches
+      the `uv` this release pins (checked against its pinned
+      SHA-256), makes a private Python environment with uv's own
+      Python, and installs the vLLM version this release pins
+      into it.
     * `manual` — the operator installs it and we discover what
-      they installed. vLLM, whose unit of installation is a
-      Python environment: an interpreter of a version we do not
-      control (specifically 3.12 for the ROCm and Intel wheels),
-      several GB per retained copy, three of six targets on a
-      non-default package index, Apple silicon served by a
-      separate project entirely, and no single digest that
-      verifies the result. Decided 2026-09-09.
+      they installed. vLLM everywhere but Linux: it has no
+      Windows build (the official container, row 42, is the way
+      there) and Apple silicon is served by a separate project.
+
+    Separate from `installable` because the two answer different
 
     Separate from `installable` because the two answer different
     questions and the UI renders them differently.
@@ -4127,11 +4130,15 @@ class HostAccelerator(BaseModel):
 class EngineInstallRequest(BaseModel):
     version: str | None = Field(
         None,
-        description='A specific upstream build to install. Omit for the newest.\nPresent so an operator who found a regression can pin the\nbuild that worked, which is the whole reason we record the\nversion rather than just "installed".\n',
+        description='A specific upstream build to install. Omit for the newest.\nPresent so an operator who found a regression can pin the\nbuild that worked, which is the whole reason we record the\nversion rather than just "installed".\n\nFor vLLM (row 73) a vLLM release such as `0.35.0`; omit it\nfor the version this release pins. Only a plain release\nnumber is accepted (digits and dots, with an optional\n`a`/`b`/`rc` or `.post` part): it becomes a package\nrequirement and a folder name, never a path or a URL.\n',
     )
     variant: str | None = Field(
         None,
-        description="Install this build variant instead of the one chosen for\nthis host, e.g. `win-sycl-x64` for an Intel Arc through\noneAPI rather than Vulkan, or `win-cpu-x64` to rule the GPU\nout while diagnosing. Omit it for the default, which is what\n`EngineAcquisition.variant` names. It must be one of\n`EngineAcquisition.alternatives` (a variant the release\npublishes for this operating system and CPU); anything else\nis a 422 that lists them.\n\nThis is the expert's way past a default chosen for hardware\nnobody on the project has run, which is most of it. It does\nnot change how this host's devices are reported: those\nfollow the default build, so a model is still scored against\nthe card the default would use.\n\n`container` (vLLM, row 42) pulls `EngineDescriptor.container.image`\nwith Docker or Podman instead: 422 when no container runtime can\nbe used here, naming why.\n",
+        description="Install this build variant instead of the one chosen for\nthis host, e.g. `win-sycl-x64` for an Intel Arc through\noneAPI rather than Vulkan, or `win-cpu-x64` to rule the GPU\nout while diagnosing. Omit it for the default, which is what\n`EngineAcquisition.variant` names. It must be one of\n`EngineAcquisition.alternatives` (a variant the release\npublishes for this operating system and CPU); anything else\nis a 422 that lists them.\n\nThis is the expert's way past a default chosen for hardware\nnobody on the project has run, which is most of it. It does\nnot change how this host's devices are reported: those\nfollow the default build, so a model is still scored against\nthe card the default would use.\n\n`container` (vLLM, row 42) pulls `EngineDescriptor.container.image`\nwith Docker or Podman instead: 422 when no container runtime can\nbe used here, naming why. `managed` (vLLM, row 73; the default\non Linux) installs vLLM into a private Python environment:\n422 on another operating system, and when no C compiler is\nset or found (`EngineAcquisition.cCompiler`, `cCompiler`).\n",
+    )
+    cCompiler: str | None = Field(
+        None,
+        description="Row 73, vLLM only: the C compiler to record as the agent's\n`vllmCCompiler` before the install starts, as an absolute path\nto a program that exists. Omit it to keep `vllmCCompiler`, or\nwhen it is unset, to take the one found on PATH. Only the\nowner may set it: it is a program the engine runs.\n",
     )
 
 
@@ -7085,43 +7092,6 @@ class ClientKeyCreated(BaseModel):
     )
 
 
-class ManagedEngine(BaseModel):
-    """
-    A build this install fetched and owns, as opposed to one found on
-    PATH or pointed at by hand. Present only when we installed it.
-
-    """
-
-    version: str = Field(
-        ...,
-        description='The build **in use** (row 13): the one every runtime without a\n`heldRuntimes` entry starts from. Not the newest on disk: an\ninstall stages its build, and a rollout moves the runtimes.\nUpstream build identifier - for llama.cpp a `bNNNN` tag, not\na semver. Copied verbatim from the release, because the only\nuseful thing to do with it is compare it to what upstream\nhas.\n',
-    )
-    stagedVersion: str | None = Field(
-        None,
-        description='A build on disk that is not in use yet: installed, and waiting\nfor a rollout, or one a rollout kept (it could run none of the\nmodels here). Absent when there is none.\n',
-    )
-    heldRuntimes: list[HeldRuntime] | None = Field(
-        None,
-        description='Runtimes that start from another build than `version`, and\nwhy (R13-CHECK-2): a build that could not load a model,\ncrashed, or answered with an error is not used for it.\n',
-    )
-    binaryPath: str = Field(
-        ..., description='Absolute path to the executable inside the managed directory.'
-    )
-    variant: str = Field(
-        ...,
-        description='Which asset was chosen, e.g. `win-cuda-13.3-x64`. Recorded\nbecause it is the answer to "why is this slow" often enough\nto be worth surfacing: a host that fell back to a CPU build\nlooks identical from the outside otherwise.\n\nA `+vulkan` suffix (`win-cuda-13.4-x64+vulkan`, since\n2026-09-27) is that build with the Vulkan backend from the\nsame release added, so a second vendor\'s card can be used\nbeside an NVIDIA one in one process.\n',
-    )
-    installedAt: AwareDatetime | None = None
-    sizeBytes: int | None = Field(
-        None,
-        description='On-disk size of this build. A Windows CUDA install is roughly\nhalf a gigabyte unpacked and we retain two, so this is worth\nshowing before someone asks where their disk went.\n',
-    )
-    previousVersion: str | None = Field(
-        None,
-        description='The build that was in use before this one, kept so a rollout\ncan go back to it with no download ("Use b11719 again").\nRetention is the build in use, the previous one, one staged\nbuild and any build a runtime is held on: keeping every build\nis not viable at this size, and keeping only the newest leaves\na bad upgrade with no way back.\n',
-    )
-
-
 class EngineAcquisition(BaseModel):
     """
     Whether this host can be given a build of this engine, and which
@@ -7132,7 +7102,7 @@ class EngineAcquisition(BaseModel):
 
     policy: Policy | None = Field(
         None,
-        description='Whether this engine is one we install at all. A property of\nthe engine, not of this host.\n\n* `managed` — we fetch, verify and retain builds of it.\n  llama.cpp, which ships prebuilt release assets with\n  per-asset digests.\n* `manual` — the operator installs it and we discover what\n  they installed. vLLM, whose unit of installation is a\n  Python environment: an interpreter of a version we do not\n  control (specifically 3.12 for the ROCm and Intel wheels),\n  several GB per retained copy, three of six targets on a\n  non-default package index, Apple silicon served by a\n  separate project entirely, and no single digest that\n  verifies the result. Decided 2026-09-09.\n\nSeparate from `installable` because the two answer different\nquestions and the UI renders them differently.\n`installable: false` under `policy: managed` means *not on\nthis host* — there is a build, just not for this one, which\nis Linux + NVIDIA llama.cpp. `policy: manual` means *not by\nus, anywhere*, and the UI owes the operator instructions\n(`manualInstall`) rather than a disabled install button.\nInferring that difference from a false boolean would be\nguesswork.\n',
+        description="Whether this engine is one we install at all. A property of\nthe engine and the operating system, not of this machine's\ncards.\n\n* `managed` — we fetch, verify and retain builds of it.\n  llama.cpp, which ships prebuilt release assets with\n  per-asset digests. vLLM on Linux (row 73): Eugene fetches\n  the `uv` this release pins (checked against its pinned\n  SHA-256), makes a private Python environment with uv's own\n  Python, and installs the vLLM version this release pins\n  into it.\n* `manual` — the operator installs it and we discover what\n  they installed. vLLM everywhere but Linux: it has no\n  Windows build (the official container, row 42, is the way\n  there) and Apple silicon is served by a separate project.\n\nSeparate from `installable` because the two answer different\n\nSeparate from `installable` because the two answer different\nquestions and the UI renders them differently.\n`installable: false` under `policy: managed` means *not on\nthis host* — there is a build, just not for this one, which\nis Linux + NVIDIA llama.cpp. `policy: manual` means *not by\nus, anywhere*, and the UI owes the operator instructions\n(`manualInstall`) rather than a disabled install button.\nInferring that difference from a false boolean would be\nguesswork.\n",
     )
     installable: bool = Field(
         ...,
@@ -7148,6 +7118,10 @@ class EngineAcquisition(BaseModel):
     reason: str | None = Field(
         None,
         description='Why not, when `installable: false`. Written for the operator,\nnaming the way forward - build from source, use a container,\nor point `binary` at an existing build. For a\n`policy: manual` engine the way forward is an install the\noperator performs, and `manualInstall` carries the command\nitself.\n\nWhen `installable: true`, a note about the build offered, or\nabsent (row 67a): stable-diffusion.cpp publishes no CUDA build\nfor Linux, so an NVIDIA card there is offered the Vulkan build,\nand this says so beside the offer.\n',
+    )
+    cCompiler: str | None = Field(
+        None,
+        description="Row 73: the C compiler vLLM is given (`CC` in each runtime's\nenvironment; Triton compiles at first use). The person\ninstalls a compiler with their own package manager and points\nEugene at it (Troy, 2026-12-11, call 73-C1): Eugene installs\nno compiler and names no package.\n\nThe agent's `vllmCCompiler` when it is set (the value in\neffect); otherwise the first of `cc`, `gcc` and `clang` this\nagent finds on its PATH, which an install records as\n`vllmCCompiler`. Absent when neither gives one: the Engines\npage then asks for the path, and an install is refused\n(422) until it names a program that exists. Present only\nfor vLLM on Linux.\n",
     )
     manualInstall: ManualInstall | None = Field(
         None,
@@ -8510,6 +8484,47 @@ class ClientAdmissionRequest(BaseModel):
         description='Root-issued OIDC access token carried alongside the app key in\nX-Eugene-Person-Token. The root checks its signature, session,\ncurrent person access and exact registered app owner on every check,\nacquisition and renewal. Required for app:workbench@ keys. Never\npersist or log this token. A standalone authority refuses it.\n',
         max_length=16384,
         min_length=1,
+    )
+
+
+class ManagedEngine(BaseModel):
+    """
+    A build this install fetched and owns, as opposed to one found on
+    PATH or pointed at by hand. Present only when we installed it.
+
+    """
+
+    version: str = Field(
+        ...,
+        description='The build **in use** (row 13): the one every runtime without a\n`heldRuntimes` entry starts from. Not the newest on disk: an\ninstall stages its build, and a rollout moves the runtimes.\nUpstream build identifier - for llama.cpp a `bNNNN` tag, not\na semver. Copied verbatim from the release, because the only\nuseful thing to do with it is compare it to what upstream\nhas.\n',
+    )
+    stagedVersion: str | None = Field(
+        None,
+        description='A build on disk that is not in use yet: installed, and waiting\nfor a rollout, or one a rollout kept (it could run none of the\nmodels here). Absent when there is none.\n',
+    )
+    heldRuntimes: list[HeldRuntime] | None = Field(
+        None,
+        description='Runtimes that start from another build than `version`, and\nwhy (R13-CHECK-2): a build that could not load a model,\ncrashed, or answered with an error is not used for it.\n',
+    )
+    binaryPath: str = Field(
+        ..., description='Absolute path to the executable inside the managed directory.'
+    )
+    variant: str = Field(
+        ...,
+        description='Which asset was chosen, e.g. `win-cuda-13.3-x64`. Recorded\nbecause it is the answer to "why is this slow" often enough\nto be worth surfacing: a host that fell back to a CPU build\nlooks identical from the outside otherwise.\n\nA `+vulkan` suffix (`win-cuda-13.4-x64+vulkan`, since\n2026-09-27) is that build with the Vulkan backend from the\nsame release added, so a second vendor\'s card can be used\nbeside an NVIDIA one in one process.\n',
+    )
+    installedAt: AwareDatetime | None = None
+    sizeBytes: int | None = Field(
+        None,
+        description='On-disk size of this build. A Windows CUDA install is roughly\nhalf a gigabyte unpacked and we retain two, so this is worth\nshowing before someone asks where their disk went.\n',
+    )
+    previousVersion: str | None = Field(
+        None,
+        description='The build that was in use before this one, kept so a rollout\ncan go back to it with no download ("Use b11719 again").\nRetention is the build in use, the previous one, one staged\nbuild and any build a runtime is held on: keeping every build\nis not viable at this size, and keeping only the newest leaves\na bad upgrade with no way back.\n\nvLLM (row 73) keeps fewer, because each copy is 10 to 15 GB:\nthe version in use and one other, the previous version or a\nnew one waiting for its update. With the agent\'s\n`vllmKeepPrevious` off, only the version in use is kept once\nan update moves to a new one.\n',
+    )
+    python: PythonEngine | None = Field(
+        None,
+        description='Row 73: the private Python environment of a Python engine\nEugene installed (vLLM), as recorded when it was installed:\nthe Python, vLLM and PyTorch versions, and what that PyTorch\nwas built for. Absent for an engine installed from release\narchives.\n',
     )
 
 

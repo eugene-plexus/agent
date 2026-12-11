@@ -113,13 +113,16 @@ def test_model_formats_do_not_depend_on_availability(authed_client: TestClient) 
 
 
 def test_vllm_is_a_manual_engine_whose_refusal_names_the_command(
-    authed_client: TestClient,
+    authed_client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Three panels from one shape: install it, here is why we cannot,
-    and here is how you do it yourself. vLLM is the third, on every
-    host, by decision — `policy: manual` says so and `manualInstall`
-    carries upstream's command for the detected host (or, on this
-    Windows dev box, the honest note that the way in is WSL)."""
+    and here is how you do it yourself. vLLM is the third off Linux (row
+    73 installs it on Linux) — `policy: manual` says so and `manualInstall`
+    carries upstream's command for the detected host (or, on a Windows
+    machine, the honest note that the way in is WSL)."""
+    from eugene_plexus_agent.engines import vllm_managed
+
+    monkeypatch.setattr(vllm_managed, "offered_here", lambda: False)
     engines = authed_client.get("/v1/engines").json()["engines"]
     vllm = next(e for e in engines if e["engine"] == "vllm")
 
@@ -139,11 +142,14 @@ def test_vllm_is_a_manual_engine_whose_refusal_names_the_command(
 
 
 def test_installing_a_manual_engine_always_422s_with_the_command(
-    authed_client: TestClient,
+    authed_client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Not 404 (the engine exists) and not 500 (nothing failed): we do
-    not install this engine, anywhere, and the detail says what to do
-    instead. A UI should read `policy` and never reach here."""
+    not install this engine off Linux (row 73), and the detail says what
+    to do instead. A UI should read `policy` and never reach here."""
+    from eugene_plexus_agent.engines import vllm_managed
+
+    monkeypatch.setattr(vllm_managed, "offered_here", lambda: False)
     response = authed_client.post("/v1/engines/vllm/install")
     assert response.status_code == 422, response.text
     detail = response.json()["detail"]["detail"]
@@ -844,7 +850,7 @@ async def test_a_known_engine_death_reaches_last_error(tmp_path: Path) -> None:
 
         assert proc.state is ProcessState.crashed
         assert proc.last_error is not None
-        assert "build-essential" in proc.last_error, proc.last_error
+        assert "vllmCCompiler" in proc.last_error, proc.last_error
         # And the generic message is replaced, not appended to.
         assert "exited with code" not in proc.last_error
     finally:

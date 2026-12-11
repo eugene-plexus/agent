@@ -34,7 +34,7 @@ from .. import (
     runtime_drain,
     tokens,
 )
-from .._generated.common_models import Problem, RestartResult
+from .._generated.common_models import ConfigUpdateRequest, Problem, RestartResult
 from .._generated.models import (
     Admission,
     AdmissionDecision,
@@ -94,6 +94,7 @@ from ..engines.container_images import ImageInstaller, ImagePlan, ImageStore, re
 from ..engines.devices import detect_devices
 from ..engines.llama_cpp import LlamaCppAdapter, places_by_itself
 from ..engines.strata import StrataAdapter
+from ..engines.vllm_managed import CONFIG_COMPILER, VllmInstaller, VllmPlan
 from ..install_proxy import lookup_authorization
 from ..model_paths import PathRule, resolve_model_path, rules_from_config
 from ..node_work import runtime_launch
@@ -101,7 +102,9 @@ from ..operations import (
     MACHINES,
     MODELS,
     note_target,
+    only_the_owner,
     operation,
+    operations_claims,
     preserve_scrubbed_owner_fields,
     refuse_owner_fields,
     scrub_for_operations,
@@ -110,18 +113,23 @@ from ..preparation import PreparationJobs
 from ..reservations import ReservationLedger
 from ..runtime_context import RuntimeContext
 from ..runtimes import (
+    CONTAINER_VARIANT,
     RuntimeSupervisor,
     _configured_binary,
     describe_engines,
     installer_for,
     plan_for,
     validate_spec,
+    vllm_installers,
 )
 from ..state import AgentState
 from ..supervisor import SpawnPlanError
 from .proxy import install_topology
 
 log = logging.getLogger(__name__)
+
+#: Row 73: the managed vLLM install's variant.
+VLLM_MANAGED = "managed"
 
 router = APIRouter()
 
@@ -698,7 +706,7 @@ async def install_engine(
             detail=f"No adapter for engine {engine!r} in this build.",
         )
     _refuse_during_rollout(request, kind)
-    if installer.running:
+    if installer.running or (kind is EngineKind.vllm and any(i.running for i in vllm_installers())):
         raise _problem(
             code=status.HTTP_409_CONFLICT,
             slug="install-in-flight",
@@ -713,12 +721,17 @@ async def install_engine(
     # this resolves the host and may reach upstream, and the operator
     # who pressed Install is not the only person using this agent.
     state: AgentState = request.app.state.agent_state
+    compiler = body.cCompiler.strip() if body and body.cCompiler else None
+    if compiler and compiler != state.get_config(CONFIG_COMPILER) and operations_claims(request):
+        # Row 73: the compiler is a program every vLLM start runs; the owner's.
+        raise only_the_owner()
     plan = await asyncio.to_thread(
         plan_for,
         kind,
         version=body.version if body else None,
         variant=body.variant if body else None,
         get_config=state.get_config,
+        compiler=compiler,
     )
     if isinstance(plan, Unavailable):
         # 422, not 404 or 500: the request was well-formed and the engine
@@ -732,13 +745,29 @@ async def install_engine(
             detail=plan.reason,
         )
 
-    if isinstance(plan, ImagePlan) is not isinstance(installer, ImageInstaller):
-        # Row 42: vLLM's one install is its image, and only vLLM has one.
+    if kind is EngineKind.vllm:
+        # Row 73: vLLM has two installs, the image and the private environment.
+        installer = installer_for(
+            kind,
+            state.get_config,
+            variant=CONTAINER_VARIANT if isinstance(plan, ImagePlan) else VLLM_MANAGED,
+        )
+        assert installer is not None
+    if isinstance(plan, VllmPlan) is not isinstance(installer, VllmInstaller) or (
+        isinstance(plan, ImagePlan) is not isinstance(installer, ImageInstaller)
+    ):
+        # Row 42: vLLM's installs are its own, and only vLLM has them.
         raise _problem(
             code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             slug="nothing-installable",
             title="Nothing installable for this host",
             detail=f"{engine} has no install of that kind.",
+        )
+    if isinstance(plan, VllmPlan) and plan.compiler != state.get_config(CONFIG_COMPILER):
+        # Recorded before the install starts, so the setting reads back as the
+        # compiler in effect, and every vLLM start gets it as CC (call 73-C1).
+        state.apply_config_patch(
+            ConfigUpdateRequest.model_validate({CONFIG_COMPILER: plan.compiler})
         )
     try:
         return installer.start(plan)  # type: ignore[arg-type]
@@ -938,7 +967,10 @@ async def uninstall_engine(request: Request, engine: str) -> Response:
         for s in state.list_runtime_specs()
         if s.engine is kind and supervisor is not None and supervisor.is_running(s.name)
     ]
-    if (installer is not None and installer.running) or active:
+    busy = (installer is not None and installer.running) or (
+        kind is EngineKind.vllm and any(i.running for i in vllm_installers())
+    )
+    if busy or active:
         raise _problem(
             code=409,
             slug="engine-in-use",

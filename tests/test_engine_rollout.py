@@ -442,10 +442,11 @@ async def test_a_second_rollout_is_refused_while_one_runs(tmp_path: Path) -> Non
     assert cancelled.state is EngineRolloutState.cancelled
 
 
-async def test_only_llama_cpp_is_rolled_out(tmp_path: Path) -> None:
+async def test_only_llama_cpp_and_vllm_are_rolled_out(tmp_path: Path) -> None:
+    """Row 73 adds vLLM (`test_engine_update.py`); the rest switch at install."""
     rollouts, _store, _fleet, _app = _setup(tmp_path, ["qwen"])
     with pytest.raises(engine_rollout.RolloutError) as refused:
-        await rollouts.start(EngineKind.vllm, None)
+        await rollouts.start(EngineKind.mlx, None)
     assert refused.value.status == 422
 
 

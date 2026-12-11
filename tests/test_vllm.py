@@ -134,8 +134,18 @@ def test_vllm_is_registered_and_loads_safetensors_only() -> None:
     # tokenizer model; claiming it would light up Launch across the whole
     # GGUF population llama.cpp already serves properly.
     assert [f.value for f in adapter.model_formats] == ["safetensors"]
-    assert adapter.install_policy is Policy.manual
     assert adapter.configured_binary_key == "vllmBinary"
+
+
+def test_vllm_is_managed_on_linux_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Row 73: Eugene installs vLLM on Linux; elsewhere it is the owner's."""
+    from eugene_plexus_agent.engines import vllm_managed
+
+    adapter = VllmAdapter()
+    monkeypatch.setattr(vllm_managed, "offered_here", lambda: False)
+    assert adapter.install_policy is Policy.manual
+    monkeypatch.setattr(vllm_managed, "offered_here", lambda: True)
+    assert adapter.install_policy is Policy.managed
 
 
 # --------------------------------------------------------------------------- #
@@ -336,6 +346,10 @@ def test_explicit_runtime_binary_still_beats_the_configured_path(
 def test_nothing_found_names_vllm_binary_as_the_fix(
     adapter: VllmAdapter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from eugene_plexus_agent.engines import vllm_managed
+
+    # Off Linux (row 73 installs vLLM on Linux, where the install is the fix).
+    monkeypatch.setattr(vllm_managed, "offered_here", lambda: False)
     monkeypatch.setattr("shutil.which", lambda name: None)
     with pytest.raises(EngineUnavailableError) as caught:
         adapter.resolve_binary(_spec())
@@ -882,7 +896,7 @@ def test_wsl_is_read_from_proc_version_not_the_environment(monkeypatch: Any) -> 
 @pytest.mark.parametrize(
     ("tail", "expected"),
     [
-        ("RuntimeError: Failed to find C compiler. Please specify", "build-essential"),
+        ("RuntimeError: Failed to find C compiler. Please specify", "vllmCCompiler"),
         ("fatal error: Python.h: No such file or directory", "python3-dev"),
         ("RuntimeError: Could not find nvcc and default cuda_home=", "VLLM_USE_FLASHINFER_SAMPLER"),
         ("RuntimeError: UVA is not available", "VLLM_WSL2_ENABLE_PIN_MEMORY"),

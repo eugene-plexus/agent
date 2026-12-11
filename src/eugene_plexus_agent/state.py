@@ -237,6 +237,56 @@ CONFIG_FIELDS: list[ConfigField] = [
         unsetMeans="The image this release pins for this machine's GPUs.",
     ),
     ConfigField(
+        # Row 73, call 73-C1 (Troy, 2026-12-11): a program of the person's,
+        # which Eugene installs none of. Read at each vLLM start.
+        key="vllmCCompiler",
+        label="C compiler for vLLM",
+        description=(
+            "The C compiler vLLM uses on this machine, as a full path.\n\n"
+            "vLLM compiles small parts of itself the first time it runs, so it needs a C "
+            "compiler. Install one with this machine's package manager, then name it here. "
+            "Eugene passes it to each vLLM it starts as `CC`. Installing vLLM on the Engines "
+            "page fills this in from `cc`, `gcc` or `clang` on the agent's PATH when it is "
+            "empty."
+        ),
+        category="engines",
+        valueType=ConfigValueType.file_path,
+        unsetMeans=(
+            "No compiler is passed: vLLM looks for one itself. Installing vLLM fills this in."
+        ),
+    ),
+    ConfigField(
+        # Row 73: the expert's package index for the vLLM Eugene installs.
+        key="vllmPackageIndex",
+        label="vLLM package index",
+        description=(
+            "A Python package index to install vLLM from on this machine, such as a "
+            "company mirror.\n\n"
+            "Expert override. Eugene asks this index first and PyPI after it, and installs "
+            "whatever vLLM this index offers for the version asked, on any graphics card; "
+            "nothing about it is checked by Eugene. Leave it empty for PyPI (NVIDIA) or "
+            "AMD's own index."
+        ),
+        category="engines",
+        valueType=ConfigValueType.string,
+        unsetMeans="PyPI for NVIDIA cards, AMD's index for AMD cards.",
+    ),
+    ConfigField(
+        # Row 73: retention of the vLLM Eugene installs (10 to 15 GB a copy).
+        key="vllmKeepPrevious",
+        label="Keep the previous vLLM",
+        description=(
+            "After an update, keep the vLLM version used before it.\n\n"
+            "A model can then go back to it without a download. Each vLLM Eugene "
+            "installs takes 10 to 15 GB. Off, only the version in use is kept once an "
+            "update moves to a new one. A new install always removes the "
+            "previous version first."
+        ),
+        category="engines",
+        valueType=ConfigValueType.boolean,
+        default=True,
+    ),
+    ConfigField(
         key="uvBinary",
         label="uv binary",
         description=(
