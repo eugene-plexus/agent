@@ -3978,8 +3978,8 @@ class Policy(StrEnum):
       they installed. vLLM everywhere but Linux: it has no
       Windows build (the official container, row 42, is the way
       there) and Apple silicon is served by a separate project.
-
-    Separate from `installable` because the two answer different
+      Nor Eugene inside a container: it has no compiler and no
+      GPU libraries of its own.
 
     Separate from `installable` because the two answer different
     questions and the UI renders them differently.
@@ -7102,7 +7102,7 @@ class EngineAcquisition(BaseModel):
 
     policy: Policy | None = Field(
         None,
-        description="Whether this engine is one we install at all. A property of\nthe engine and the operating system, not of this machine's\ncards.\n\n* `managed` — we fetch, verify and retain builds of it.\n  llama.cpp, which ships prebuilt release assets with\n  per-asset digests. vLLM on Linux (row 73): Eugene fetches\n  the `uv` this release pins (checked against its pinned\n  SHA-256), makes a private Python environment with uv's own\n  Python, and installs the vLLM version this release pins\n  into it.\n* `manual` — the operator installs it and we discover what\n  they installed. vLLM everywhere but Linux: it has no\n  Windows build (the official container, row 42, is the way\n  there) and Apple silicon is served by a separate project.\n\nSeparate from `installable` because the two answer different\n\nSeparate from `installable` because the two answer different\nquestions and the UI renders them differently.\n`installable: false` under `policy: managed` means *not on\nthis host* — there is a build, just not for this one, which\nis Linux + NVIDIA llama.cpp. `policy: manual` means *not by\nus, anywhere*, and the UI owes the operator instructions\n(`manualInstall`) rather than a disabled install button.\nInferring that difference from a false boolean would be\nguesswork.\n",
+        description="Whether this engine is one we install at all. A property of\nthe engine and the operating system, not of this machine's\ncards.\n\n* `managed` — we fetch, verify and retain builds of it.\n  llama.cpp, which ships prebuilt release assets with\n  per-asset digests. vLLM on Linux (row 73): Eugene fetches\n  the `uv` this release pins (checked against its pinned\n  SHA-256), makes a private Python environment with uv's own\n  Python, and installs the vLLM version this release pins\n  into it.\n* `manual` — the operator installs it and we discover what\n  they installed. vLLM everywhere but Linux: it has no\n  Windows build (the official container, row 42, is the way\n  there) and Apple silicon is served by a separate project.\n  Nor Eugene inside a container: it has no compiler and no\n  GPU libraries of its own.\n\nSeparate from `installable` because the two answer different\nquestions and the UI renders them differently.\n`installable: false` under `policy: managed` means *not on\nthis host* — there is a build, just not for this one, which\nis Linux + NVIDIA llama.cpp. `policy: manual` means *not by\nus, anywhere*, and the UI owes the operator instructions\n(`manualInstall`) rather than a disabled install button.\nInferring that difference from a false boolean would be\nguesswork.\n",
     )
     installable: bool = Field(
         ...,
@@ -7348,7 +7348,7 @@ class RuntimeSpec(BaseModel):
     )
     adapters: list[AdapterEntry] | None = Field(
         None,
-        description="`llama_cpp` and `vllm` only (row 61): LoRA adapters loaded\nbeside the model, each applied only to a request for\n`<modelAlias>:<name>`; a request for the alias alone gets the\nbase. Resolved to this node's spelling at every spawn, as\n`modelPath` is.\n\n* llama.cpp: `--lora <path>` for each, in order, and\n  `--lora-init-without-apply`, so every adapter starts at\n  scale 0 and the companion driver applies one per request\n  (`lora: [{id, scale: 1}]`, by the id `/lora-adapters`\n  gives it).\n* vLLM: `--enable-lora`, `--lora-modules <name>=<path>` for\n  each, `--max-loras` the count and `--max-lora-rank` the\n  largest `rank` given; the companion sends the adapter's\n  name as `model`.\n\nRefused at declaration on any other engine, or with two\nentries of one name. The companion driver lists each adapter\nthe engine holds as its own model, so the gateway routes a\nrequest for it only to runtimes that hold it. Changing them\nrestarts the engine.\n",
+        description="`llama_cpp` and `vllm` only (row 61): LoRA adapters loaded\nbeside the model, each applied only to a request for\n`<modelAlias>:<name>`; a request for the alias alone gets the\nbase. Resolved to this node's spelling at every spawn, as\n`modelPath` is.\n\n* llama.cpp: `--lora <path>` for each, in order, and\n  `--lora-init-without-apply`. The companion driver names\n  every adapter `/lora-adapters` lists on each request, with\n  its scale: 1 for the one asked for, 0 for each other one\n  (`lora: [{id, scale}]`). A shorter list is not enough: the\n  engine keeps its own scale, 1, for an adapter a request\n  leaves out.\n* vLLM: `--enable-lora`, `--lora-modules <name>=<path>` for\n  each, `--max-loras` the count and `--max-lora-rank` the\n  largest `rank` given; the companion sends the adapter's\n  name as `model`.\n\nRefused at declaration on any other engine, or with two\nentries of one name. The companion driver lists each adapter\nthe engine holds as its own model, so the gateway routes a\nrequest for it only to runtimes that hold it. Changing them\nrestarts the engine.\n",
     )
     profile: RuntimeProfile | None = None
 
