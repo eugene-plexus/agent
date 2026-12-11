@@ -500,8 +500,10 @@ class LlamaCppAdapter(EngineAdapter):
         argv += speculation.metrics_argv([*argv, *(spec.extraArgs or [])])
 
         # Row 61: each LoRA adapter loaded beside the model, in order (its
-        # `/lora-adapters` id is its place here), all at scale 0 until a
-        # request names one: the base model's own requests get none of them.
+        # `/lora-adapters` id is its place here). `--lora-init-without-apply`
+        # does not hold them at 0 for a request on the managed build (b13171
+        # lists and applies 1.0), so the companion names every adapter with
+        # its scale on each request: the base model's own requests get none.
         if spec.adapters:
             for entry in spec.adapters:
                 argv += ["--lora", entry.path]
