@@ -1146,6 +1146,38 @@ class LoraStackEntry(BaseModel):
     )
 
 
+class AdapterEntry(BaseModel):
+    """
+    One LoRA adapter a language model's runtime holds beside its base
+    (row 61). Unlike an image model's LoRA stack (`LoraStackEntry`),
+    an adapter is not applied to every request: the engine loads it
+    and applies it only to a request for `<model alias>:<name>`. A
+    request for the model's own alias gets the base model alone. The
+    same shape on a profile (`ModelProfileSpec.adapters`) and a
+    runtime (`RuntimeSpec.adapters`), so composing one into the other
+    is a copy.
+
+    """
+
+    name: str = Field(
+        ...,
+        description="What a client adds to the model's alias to ask for this\nadapter: `<alias>:<name>` on `GET /v1/models`. Unique within\none profile or runtime. No `:` or `/`, so the joined id reads\none way.\n",
+        max_length=64,
+        min_length=1,
+        pattern='^[A-Za-z0-9][A-Za-z0-9._-]*$',
+    )
+    path: str = Field(
+        ...,
+        description='The adapter, as the library spells it (`LibraryModel.path` of\nan item whose `kind` is `lora` and whose `lora.task` is\n`text`): a GGUF adapter file for llama.cpp, an adapter folder\n(`adapter_config.json`) for vLLM. A node resolves it to its\nown spelling at every spawn.\n',
+        min_length=1,
+    )
+    rank: int | None = Field(
+        None,
+        description="The adapter's rank, as the library read it\n(`LoraDetail.rank`). vLLM must be told the largest rank it\nwill load (`--max-lora-rank`); llama.cpp reads it from the\nfile and ignores this.\n",
+        ge=1,
+    )
+
+
 class MlxQuantizationRule(StrEnum):
     """
     The one marker the library reads that decides an engine: a
@@ -4373,6 +4405,28 @@ class FrameworkAccelerator(StrEnum):
     unknown = 'unknown'
 
 
+class RuntimeAdapter(BaseModel):
+    """
+    One declared LoRA adapter of a runtime (`AdapterEntry`), with
+    what the running engine reports of it (row 61). Read back when
+    the runtime becomes ready: `GET /lora-adapters` on llama-server,
+    `GET /v1/models` on vLLM.
+
+    """
+
+    name: str
+    path: str
+    rank: int | None = None
+    loaded: bool | None = Field(
+        None,
+        description='True when the running engine lists this adapter; false when it\nruns without it. Absent when no process runs, or the engine\ncould not be asked.\n',
+    )
+    engineId: int | None = Field(
+        None,
+        description="llama-server's id for the adapter (its index in\n`/lora-adapters`), which a request names to apply it. Absent\nfor vLLM, which takes the adapter's name.\n",
+    )
+
+
 class RuntimeProfile(BaseModel):
     """
     The library profile this runtime was launched from, as the
@@ -7318,6 +7372,10 @@ class RuntimeSpec(BaseModel):
         None,
         description="`sd_cpp` only (row 67a): the LoRAs applied to every image this\nruntime makes, in order, each with its weight. Resolved to this\nnode's spelling at every spawn and handed to the companion\ndriver, which sends them with each request. Changing them\nrestarts nothing in the engine: they apply per request.\n",
     )
+    adapters: list[AdapterEntry] | None = Field(
+        None,
+        description="`llama_cpp` and `vllm` only (row 61): LoRA adapters loaded\nbeside the model, each applied only to a request for\n`<modelAlias>:<name>`; a request for the alias alone gets the\nbase. Resolved to this node's spelling at every spawn, as\n`modelPath` is.\n\n* llama.cpp: `--lora <path>` for each, in order, and\n  `--lora-init-without-apply`, so every adapter starts at\n  scale 0 and the companion driver applies one per request\n  (`lora: [{id, scale: 1}]`, by the id `/lora-adapters`\n  gives it).\n* vLLM: `--enable-lora`, `--lora-modules <name>=<path>` for\n  each, `--max-loras` the count and `--max-lora-rank` the\n  largest `rank` given; the companion sends the adapter's\n  name as `model`.\n\nRefused at declaration on any other engine, or with two\nentries of one name. The companion driver lists each adapter\nthe engine holds as its own model, so the gateway routes a\nrequest for it only to runtimes that hold it. Changing them\nrestarts the engine.\n",
+    )
     profile: RuntimeProfile | None = None
 
 
@@ -8509,6 +8567,10 @@ class Runtime(BaseModel):
     binary: str | None = None
     slots: dict[str, str] | None = Field(None, min_length=1)
     loras: list[LoraStackEntry] | None = None
+    adapters: list[RuntimeAdapter] | None = Field(
+        None,
+        description='As declared (`RuntimeSpec.adapters`), each with what the\nrunning engine reports of it (row 61).\n',
+    )
     profile: RuntimeProfile | None = None
     driver: str | None = Field(
         None,

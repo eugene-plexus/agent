@@ -461,6 +461,17 @@ def refuse_owner_fields(
         if not in_library(path):
             raise refuse(f"loras[{index}]", "a file outside the Library's folders")
         model_moved = True
+    # Row 61: so does a language model's adapter.
+    before_adapters = {
+        getattr(entry, "path", None) for entry in (getattr(previous, "adapters", None) or [])
+    }
+    for index, entry in enumerate(getattr(spec, "adapters", None) or []):
+        path = getattr(entry, "path", None)
+        if path in before_adapters:
+            continue
+        if not in_library(path):
+            raise refuse(f"adapters[{index}]", "a file outside the Library's folders")
+        model_moved = True
     for key, value in flags.items():
         if value in (None, "") or before.get(key) == value:
             continue

@@ -70,6 +70,7 @@ def test_declaring_a_runtime_declares_its_companion(
         "imageModel": None,
         "imageLoras": None,
         "imageLibraryFolders": None,
+        "adapters": None,
     }
     # And it was handed to the component supervisor to spawn.
     assert ("add_and_start", "qwen3-a-driver") in stub_supervisor.calls

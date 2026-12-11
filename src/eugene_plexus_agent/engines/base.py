@@ -926,6 +926,15 @@ class EngineAdapter(abc.ABC):
         """`(drafted, accepted)` token counters from the running engine."""
         return None
 
+    #: Row 61: this engine loads a language model's LoRA adapters beside it
+    #: (`RuntimeSpec.adapters`), each applied per request by its companion.
+    loads_adapters: bool = False
+
+    async def read_adapters(self, base_url: str) -> list[tuple[int, str]] | None:
+        """Row 61: `(engine id, path)` of each adapter the running engine
+        holds, in its own order; None when it cannot say."""
+        return None
+
     async def read_load(self, base_url: str) -> int | None:
         """Requests occupying the running engine now, from every client of it
         (row 14, M4-LOAD). None when the engine has no such number or did not

@@ -63,6 +63,9 @@ def runtime_spec(model: dict[str, Any], profile: dict[str, Any], *, start: bool)
         # would be served as the model id. It is served under the name Ollama calls it.
         fields["modelAlias"] = model["name"]
     fields.update(image_parts(model, profile))
+    if profile.get("adapters"):
+        # Row 61: a language model's adapters, copied as declared.
+        fields["adapters"] = list(profile["adapters"])
     return RuntimeSpec.model_validate(
         {
             "name": (base + suffix)[:60].rstrip("-"),
@@ -484,6 +487,7 @@ class NodeActions:
                     "env",
                     "slots",
                     "loras",
+                    "adapters",
                 ):
                     if _declared(existing, key) != _declared(spec, key):
                         raise ValueError(

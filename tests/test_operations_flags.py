@@ -351,3 +351,25 @@ def test_an_image_models_parts_and_loras_stay_inside_the_library(
     assert said is not None and "(slots.vae)" in said
     said = _refused(image(loras=[LoraStackEntry(path="/elsewhere/ink.safetensors")]), folders)
     assert said is not None and "(loras[0])" in said
+
+
+def test_a_language_models_adapters_stay_inside_the_library(
+    library: tuple[Any, Path],
+) -> None:
+    """Row 61: an adapter is a file the engine opens, so an operations token
+    names one inside a Library folder, as it does `modelPath`."""
+    from eugene_plexus_agent._generated.models import AdapterEntry
+
+    folders, lib = library
+
+    def chat(**fields: Any) -> RuntimeSpec:
+        return RuntimeSpec(
+            name="tiny", engine=EngineKind.llama_cpp, modelPath=str(lib / "tiny.gguf"), **fields
+        )
+
+    inside = chat(adapters=[AdapterEntry(name="poet", path=str(lib / "poet.gguf"))])
+    assert _refused(inside, folders) is None
+    said = _refused(
+        chat(adapters=[AdapterEntry(name="poet", path="/elsewhere/poet.gguf")]), folders
+    )
+    assert said is not None and "(adapters[0])" in said

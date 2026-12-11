@@ -491,11 +491,17 @@ class VllmAdapter(EngineAdapter):
             if planned.note and not planned.argv:
                 log.warning("%s: %s The profile's setting is not passed", spec.name, planned.note)
 
+        # Row 61: LoRA adapters beside the model, each served under its own
+        # name, which the companion sends as `model` to apply it.
+        argv += lora_argv(spec)
+
         # Verbatim, last, so an operator can always override something the
         # curated surface generated above.
         if spec.extraArgs:
             argv += list(spec.extraArgs)
         return argv
+
+    loads_adapters = True
 
     def working_directory(self, spec: RuntimeSpec, binary: DiscoveredBinary) -> str | None:
         """Inherit the agent's cwd unless told otherwise.
@@ -1534,3 +1540,25 @@ __all__ = [
     "interpreter_from_shebang",
     "manual_install_for",
 ]
+
+
+#: The ranks vLLM's `LoRAConfig` accepts for `--max-lora-rank` (row 61).
+_LORA_RANKS = (8, 16, 32, 64, 128, 256, 320, 512)
+
+
+def lora_argv(spec: RuntimeSpec) -> list[str]:
+    """`--enable-lora`, one `--lora-modules <name>=<path>` per adapter,
+    `--max-loras` the count, and `--max-lora-rank` the smallest rank vLLM
+    takes that holds the largest given (row 61). Nothing without adapters."""
+    if not spec.adapters:
+        return []
+    argv = ["--enable-lora"]
+    for entry in spec.adapters:
+        argv += ["--lora-modules", f"{entry.name}={entry.path}"]
+    argv += ["--max-loras", str(len(spec.adapters))]
+    ranks = [entry.rank for entry in spec.adapters if entry.rank]
+    if ranks:
+        largest = max(ranks)
+        rank = next((r for r in _LORA_RANKS if r >= largest), largest)
+        argv += ["--max-lora-rank", str(rank)]
+    return argv

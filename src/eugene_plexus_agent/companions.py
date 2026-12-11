@@ -103,6 +103,10 @@ MANAGED_KEYS = (
     # Row 67a-3: each Library folder as the Library spells it, a tab, and how
     # this node opens it, so the companion can open a request's own LoRA.
     "imageLibraryFolders",
+    # Row 61: a language model's LoRA adapters (`<name>\t<path>`, paths as
+    # this node opens them); each is listed as `<alias>:<name>` and applied
+    # only to a request for it.
+    "adapters",
 )
 
 #: Handed to every companion at spawn, naming `MANAGED_KEYS`, so the driver
@@ -154,6 +158,7 @@ def render_config(
         "imageModel": None,
         "imageLoras": None,
         "imageLibraryFolders": None,
+        "adapters": None,
     }
     for key, value in (overrides or {}).items():
         if key not in MANAGED_KEYS:
@@ -284,11 +289,19 @@ def _folders_here() -> list[str] | None:
 
 
 def _with_local_paths(spec: RuntimeSpec) -> RuntimeSpec:
-    if _local_path is None or not spec.loras:
+    if _local_path is None or not (spec.loras or spec.adapters):
         return spec
     resolve = _local_path
-    loras = [entry.model_copy(update={"path": resolve(entry.path)}) for entry in spec.loras]
-    return spec.model_copy(update={"loras": loras})
+    update: dict[str, Any] = {}
+    if spec.loras:
+        update["loras"] = [
+            entry.model_copy(update={"path": resolve(entry.path)}) for entry in spec.loras
+        ]
+    if spec.adapters:
+        update["adapters"] = [
+            entry.model_copy(update={"path": resolve(entry.path)}) for entry in spec.adapters
+        ]
+    return spec.model_copy(update=update)
 
 
 def companion_overrides(spec: RuntimeSpec) -> dict[str, Any]:
@@ -298,9 +311,14 @@ def companion_overrides(spec: RuntimeSpec) -> dict[str, Any]:
     adapter = adapter_for(spec.engine)
     if adapter is None:
         return {}
-    overrides = dict(adapter.companion_overrides(_with_local_paths(spec)))
+    local = _with_local_paths(spec)
+    overrides = dict(adapter.companion_overrides(local))
     if overrides.get("imageModel") is True:
         overrides["imageLibraryFolders"] = _folders_here()
+    if adapter.loads_adapters and local.adapters:
+        # Row 61: which adapter each `<alias>:<name>` applies, and the file the
+        # engine loaded it from, which is how the companion finds its id.
+        overrides["adapters"] = [f"{entry.name}\t{entry.path}" for entry in local.adapters]
     return overrides
 
 

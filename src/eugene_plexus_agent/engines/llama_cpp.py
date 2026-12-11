@@ -499,6 +499,14 @@ class LlamaCppAdapter(EngineAdapter):
         # The counters the run's acceptance rate is read from.
         argv += speculation.metrics_argv([*argv, *(spec.extraArgs or [])])
 
+        # Row 61: each LoRA adapter loaded beside the model, in order (its
+        # `/lora-adapters` id is its place here), all at scale 0 until a
+        # request names one: the base model's own requests get none of them.
+        if spec.adapters:
+            for entry in spec.adapters:
+                argv += ["--lora", entry.path]
+            argv.append("--lora-init-without-apply")
+
         # Verbatim, last, so an operator can always override something the
         # curated surface generated above.
         if spec.extraArgs:
@@ -514,7 +522,35 @@ class LlamaCppAdapter(EngineAdapter):
 
     def companion_files(self, spec: RuntimeSpec) -> tuple[str, ...]:
         found = speculation.companion(spec.flags)
-        return (found,) if found else ()
+        # Row 61: a language model's adapters are opened beside it, so a
+        # node's local copy of the model carries them too.
+        adapters = tuple(entry.path for entry in spec.adapters or [])
+        return ((found,) if found else ()) + adapters
+
+    loads_adapters = True
+
+    async def read_adapters(self, base_url: str) -> list[tuple[int, str]] | None:
+        """`GET /lora-adapters`: `[{id, path, scale}]`, one per `--lora`."""
+        try:
+            response = await _probe_client().get(
+                f"{base_url.rstrip('/')}/lora-adapters", timeout=_PROBE_TIMEOUT_SECONDS
+            )
+            if not response.is_success:
+                return None
+            listed = response.json()
+        except (httpx.HTTPError, json.JSONDecodeError, ValueError) as e:
+            log.debug("adapter read from %s failed: %s", base_url, e)
+            return None
+        if not isinstance(listed, list):
+            return None
+        out: list[tuple[int, str]] = []
+        for item in listed:
+            if not isinstance(item, dict):
+                continue
+            ident, path = item.get("id"), item.get("path")
+            if isinstance(ident, int) and not isinstance(ident, bool) and isinstance(path, str):
+                out.append((ident, path))
+        return out
 
     def speculation_view(self, spec: RuntimeSpec, argv: list[str]) -> RuntimeSpeculation | None:
         """What the running command line speculates with, and why anything

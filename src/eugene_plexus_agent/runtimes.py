@@ -51,6 +51,7 @@ from ._generated.models import (
     Origin,
     Policy,
     Runtime,
+    RuntimeAdapter,
     RuntimeCapabilities,
     RuntimeContainer,
     RuntimeDiskPromptCache,
@@ -644,6 +645,14 @@ class _RuntimePlanner:
             ]
             if loras != spec.loras:
                 spec = spec.model_copy(update={"loras": loras})
+        # Row 61: a language model's adapters too.
+        if spec.adapters:
+            adapters = [
+                entry.model_copy(update={"path": self._map_path(entry.path, rules, settings)})
+                for entry in spec.adapters
+            ]
+            if adapters != spec.adapters:
+                spec = spec.model_copy(update={"adapters": adapters})
         budget = self.launch_budget() if self.launch_budget is not None else None
         return self._adapter.with_memory_budget(spec, budget)
 
@@ -832,6 +841,9 @@ class RuntimeSupervisor:
         # Keyed on the process too (`_run_of`): counters count from the
         # engine's start, so a restart's are new ones.
         self._speculation: dict[str, tuple[_Run, float, int | None, int | None]] = {}
+        #: Row 61: each run's adapters as its engine listed them once ready,
+        #: `(engine id, path)` in the engine's order; None when it would not say.
+        self._adapters_read: dict[str, tuple[_Run, list[tuple[int, str]] | None]] = {}
         #: Row 14: the engine's own count of requests occupying it, by runtime, with
         #: the run it was read from (a new run drops it) and None when the engine
         #: did not say. Read on every readiness poll of a ready engine.
@@ -1179,6 +1191,7 @@ class RuntimeSupervisor:
         self._proved_ready.pop(name, None)
         self._stop_reasons.pop(name, None)
         self._speculation.pop(name, None)
+        self._adapters_read.pop(name, None)
         self._engine_load.pop(name, None)
         self._forget_stop(name)
         self._copy_notes.pop(name, None)
@@ -1524,6 +1537,8 @@ class RuntimeSupervisor:
             # Row 67a: an image model's parts and LoRA stack, as declared.
             slots=spec.slots,
             loras=spec.loras,
+            # Row 61: each adapter as declared, with what the engine said of it.
+            adapters=self._adapters_view(spec, status),
             # Recorded by whoever declared it, reported, never read.
             profile=spec.profile,
             # Derived from the declaration: `autoDriver` means the agent
@@ -2261,6 +2276,12 @@ class RuntimeSupervisor:
             self._readiness[spec.name] = None
         if isinstance(outcome, Ready) and speculation.in_argv(sp.last_argv or []):
             await self._read_speculation(spec, adapter, base, started_at)
+        if isinstance(outcome, Ready) and spec.adapters and adapter.loads_adapters:
+            read = self._adapters_read.get(spec.name)
+            if read is None or read[0] != started_at:
+                listed = await adapter.read_adapters(base)
+                if self._processes.get(spec.name) is sp and _run_of(sp) == started_at:
+                    self._adapters_read[spec.name] = (started_at, listed)
         if isinstance(outcome, Ready):
             load = await adapter.read_load(base)
             if self._processes.get(spec.name) is sp and _run_of(sp) == started_at:
@@ -2268,6 +2289,43 @@ class RuntimeSupervisor:
         else:
             self._engine_load.pop(spec.name, None)
         await self._inspect_container(spec.name, sp, started_at)
+
+    def _adapters_view(
+        self, spec: RuntimeSpec, status: RuntimeStatus
+    ) -> list[RuntimeAdapter] | None:
+        """Row 61: each declared adapter, and whether the running engine lists
+        it. llama-server numbers its adapters in `--lora` order, so the entry
+        at an adapter's place is its own when it names the same file."""
+        if not spec.adapters:
+            return None
+        sp = self._processes.get(spec.name)
+        read = self._adapters_read.get(spec.name)
+        listed: list[tuple[int, str]] | None = None
+        if (
+            status in _PROCESS_RUNNING
+            and sp is not None
+            and read is not None
+            and read[0] == _run_of(sp)
+        ):
+            listed = read[1]
+        out: list[RuntimeAdapter] = []
+        for index, entry in enumerate(spec.adapters):
+            loaded: bool | None = None
+            engine_id: int | None = None
+            if listed is not None:
+                found = listed[index] if index < len(listed) else None
+                loaded = found is not None and _same_file_name(found[1], entry.path)
+                engine_id = found[0] if loaded and found is not None else None
+            out.append(
+                RuntimeAdapter(
+                    name=entry.name,
+                    path=entry.path,
+                    rank=entry.rank,
+                    loaded=loaded,
+                    engineId=engine_id,
+                )
+            )
+        return out
 
     async def _read_speculation(
         self, spec: RuntimeSpec, adapter: EngineAdapter, base: str, started_at: _Run
@@ -2308,6 +2366,16 @@ class _WarmUp:
 
 def _run_of(sp: SupervisedProcess) -> _Run:
     return (sp.last_restart, sp.spawns)
+
+
+def _same_file_name(opened: str, declared: str) -> bool:
+    """The engine reports the path it was given, which is this node's
+    spelling; the declaration keeps the Library's. Their last parts agree."""
+
+    def last(path: str) -> str:
+        return path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+
+    return last(opened) == last(declared)
 
 
 # One installer per engine, created on demand and kept for the life of the
@@ -2859,6 +2927,17 @@ def validate_spec(spec: RuntimeSpec, get_config: ConfigGetter | None = None) -> 
             f"{spec.engine.value} starts no image model, so it takes no image parts (slots) or "
             f"LoRA stack (loras). Use engine sd_cpp."
         )
+    if spec.adapters:
+        # Row 61: a language model's adapters, held by the engines that load them.
+        if not adapter.loads_adapters:
+            return (
+                f"{spec.engine.value} loads no LoRA adapters beside a model (adapters). "
+                "Use engine llama_cpp or vllm, or remove the adapters."
+            )
+        names = [entry.name for entry in spec.adapters]
+        twice = sorted({name for name in names if names.count(name) > 1})
+        if twice:
+            return f"Two adapters are named {', '.join(twice)}. Give each its own name."
     if spec.flags:
         unknown = adapter.validate_flags(spec.flags)
         if unknown:
