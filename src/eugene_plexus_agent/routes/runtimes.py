@@ -34,7 +34,7 @@ from .. import (
     runtime_drain,
     tokens,
 )
-from .._generated.common_models import ConfigUpdateRequest, Problem, RestartResult
+from .._generated.common_models import Problem, RestartResult
 from .._generated.models import (
     Admission,
     AdmissionDecision,
@@ -119,6 +119,8 @@ from ..runtimes import (
     describe_engines,
     installer_for,
     plan_for,
+    record_vllm_compiler,
+    running_vllm_versions,
     validate_spec,
     vllm_installers,
 )
@@ -763,12 +765,12 @@ async def install_engine(
             title="Nothing installable for this host",
             detail=f"{engine} has no install of that kind.",
         )
-    if isinstance(plan, VllmPlan) and plan.compiler != state.get_config(CONFIG_COMPILER):
+    if isinstance(plan, VllmPlan) and isinstance(installer, VllmInstaller):
         # Recorded before the install starts, so the setting reads back as the
         # compiler in effect, and every vLLM start gets it as CC (call 73-C1).
-        state.apply_config_patch(
-            ConfigUpdateRequest.model_validate({CONFIG_COMPILER: plan.compiler})
-        )
+        record_vllm_compiler(state, plan)
+        app = request.app
+        installer.running_versions = lambda: running_vllm_versions(app)
     try:
         return installer.start(plan)  # type: ignore[arg-type]
     except AcquisitionError as e:

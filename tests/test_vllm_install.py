@@ -88,6 +88,9 @@ class FakeUv:
         return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
+#: The real offer check, before the autouse fixture stands in for it.
+_OFFERED_HERE = vllm_managed.offered_here
+
 CUDA = HostAccelerator(
     os=Os.linux, arch=Arch.x64, accelerator=Accelerator.cuda, acceleratorVersion="13.0"
 )
@@ -192,17 +195,144 @@ async def test_two_versions_are_kept_and_the_previous_is_removed_third(
     assert store.in_use().version == "0.2.0"
 
 
-async def test_keep_previous_off_leaves_only_the_version_in_use(
-    tmp_path: Path, compiler: str
-) -> None:
+async def test_an_install_keeps_every_version_a_runtime_runs(tmp_path: Path, compiler: str) -> None:
+    """The review's probe: a runtime still runs 0.1.0 (its drain was
+    cancelled) while 0.2.0 is in use. Installing 0.3.0 removes the previous
+    version only when nothing runs from it."""
     store = ManagedStore(tmp_path / "engines", EngineKind.vllm)
     uv = FakeUv(tmp_path / "uv")
-    installer = _installer(tmp_path, uv, vllmKeepPrevious=False)
+    installer = _installer(tmp_path, uv)
     await _install(installer, _plan("0.1.0", compiler))
     await _install(installer, _plan("0.2.0", compiler))
     store.set_in_use("0.2.0")
-    vllm_managed.prune(store, keep_previous=False)
+    installer.running_versions = lambda: {"0.1.0", "0.2.0"}
+    assert (await _install(installer, _plan("0.3.0", compiler))).state is State.done
+    assert {b.version for b in store.list_builds()} == {"0.1.0", "0.2.0", "0.3.0"}
+
+
+def test_turning_keep_previous_off_removes_the_previous_vllm(
+    app: Any, authed_client: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The setting says what is on disk: off, the previous version goes now,
+    not at the next update."""
+    monkeypatch.setenv("EUGENE_PLEXUS_AGENT_ENGINE_ROOT", str(tmp_path / "engines"))
+    store = ManagedStore(tmp_path / "engines", EngineKind.vllm)
+    _managed_build(tmp_path / "engines", "0.1.0")
+    _managed_build(tmp_path / "engines", "0.2.0")
+    store.set_in_use("0.1.0")
+    store.set_in_use("0.2.0")
+    kept = authed_client.patch("/v1/config", json={vllm_managed.CONFIG_KEEP_PREVIOUS: True})
+    assert kept.is_success, kept.text
+    assert {b.version for b in store.list_builds()} == {"0.1.0", "0.2.0"}
+    off = authed_client.patch("/v1/config", json={vllm_managed.CONFIG_KEEP_PREVIOUS: False})
+    assert off.is_success, off.text
     assert [b.version for b in store.list_builds()] == ["0.2.0"]
+
+
+def test_a_compiler_setting_eugene_cannot_run_is_refused_not_stored(
+    app: Any, authed_client: Any, tmp_path: Path, compiler: str
+) -> None:
+    """A typo would stop every vLLM start: it is refused, and the setting
+    keeps the compiler in effect."""
+    first = authed_client.patch("/v1/config", json={vllm_managed.CONFIG_COMPILER: compiler})
+    assert vllm_managed.CONFIG_COMPILER in first.json()["applied"], first.text
+    typo = str(tmp_path / "bin" / "gccc")
+    refused = authed_client.patch("/v1/config", json={vllm_managed.CONFIG_COMPILER: typo})
+    body = refused.json()
+    assert vllm_managed.CONFIG_COMPILER not in body["applied"]
+    assert [r["key"] for r in body["rejected"]] == [vllm_managed.CONFIG_COMPILER]
+    assert "gccc" in body["rejected"][0]["message"]
+    assert app.state.agent_state.get_config(vllm_managed.CONFIG_COMPILER) == compiler
+    cleared = authed_client.patch("/v1/config", json={vllm_managed.CONFIG_COMPILER: None})
+    assert vllm_managed.CONFIG_COMPILER in cleared.json()["applied"]
+
+
+def test_prune_keeps_what_runtimes_run(tmp_path: Path) -> None:
+    store = ManagedStore(tmp_path / "engines", EngineKind.vllm)
+    for version in ("0.1.0", "0.2.0", "0.3.0"):
+        _managed_build(tmp_path / "engines", version)
+    store.set_in_use("0.2.0")
+    store.set_in_use("0.3.0")
+    removed = vllm_managed.prune(store, keep_previous=False, running={"0.1.0"})
+    assert removed == ["0.2.0"]
+    assert {b.version for b in store.list_builds()} == {"0.1.0", "0.3.0"}
+
+
+def test_eugene_in_a_container_is_not_offered_the_install(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from eugene_plexus_agent import container_runtime
+
+    monkeypatch.setattr(vllm_managed, "_on_linux", lambda: True)
+    monkeypatch.setattr(container_runtime, "_inside_a_container", lambda: False)
+    assert _OFFERED_HERE() is True
+    monkeypatch.setattr(container_runtime, "_inside_a_container", lambda: True)
+    assert _OFFERED_HERE() is False
+
+
+def test_eugenes_own_account_runs_only_a_compiler_nobody_else_can_change(
+    compiler: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As `vllmBinary` is checked (row 8): every vLLM start runs it."""
+    from eugene_plexus_agent import exec_trust
+
+    monkeypatch.setattr(exec_trust, "own_account", lambda: True)
+    monkeypatch.setattr(
+        exec_trust,
+        "untrusted",
+        lambda path, instead="": f"Eugene's own account will not run {path}: dana can change it",
+    )
+    problem = vllm_managed.compiler_problem(compiler)
+    assert problem is not None and "dana can change it" in problem
+
+
+def test_the_compiler_is_looked_for_only_in_folders_nobody_else_can_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from eugene_plexus_agent import exec_trust
+
+    looked: list[Any] = []
+
+    def which(name: str, path: Any = None) -> None:
+        looked.append(path)
+
+    monkeypatch.setattr(exec_trust, "search_path", lambda configured=None: "/usr/bin:/bin")
+    monkeypatch.setattr(vllm_managed.shutil, "which", which)
+    assert vllm_managed.find_compiler(_config()) is None
+    assert looked and all(path == "/usr/bin:/bin" for path in looked)
+
+
+def _orphan_uv(folder: Path) -> Any:
+    """A process in its own session whose command line names `folder`, as
+    the uv of an install an agent stopped mid-way."""
+    import subprocess
+
+    return subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(120)", str(folder / "venv")],
+        start_new_session=True,
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="process groups and /proc are Linux's")
+async def test_a_reinstall_ends_the_uv_an_earlier_agent_left_running(
+    tmp_path: Path, compiler: str
+) -> None:
+    """uv runs in its own session, so an agent that stops mid-install
+    leaves it writing into the folder the next install clears."""
+    store = ManagedStore(tmp_path / "engines", EngineKind.vllm)
+    folder = store.build_dir("0.35.0")
+    folder.mkdir(parents=True)
+    orphan = _orphan_uv(folder)
+    try:
+        (folder / ".uv.pid").write_text(str(orphan.pid), encoding="utf-8")
+        uv = FakeUv(tmp_path / "uv")
+        done = await _install(_installer(tmp_path, uv), _plan("0.35.0", compiler))
+        assert done.state is State.done, done.error
+        assert orphan.wait(timeout=10) is not None
+    finally:
+        if orphan.poll() is None:
+            orphan.kill()
+            orphan.wait()
 
 
 async def test_a_missing_wheel_names_the_platform_and_the_fix(
@@ -237,7 +367,7 @@ async def test_a_missing_wheel_names_the_platform_and_the_fix(
 
 
 async def test_a_full_disk_names_the_space_and_removes_the_half_install(
-    tmp_path: Path, compiler: str
+    tmp_path: Path, compiler: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     uv = FakeUv(tmp_path / "uv")
     uv.fail(
@@ -250,8 +380,16 @@ async def test_a_full_disk_names_the_space_and_removes_the_half_install(
         }
     )
     installer = _installer(tmp_path, uv)
+    target = ManagedStore(tmp_path / "engines", EngineKind.vllm).build_dir("0.35.0")
+    # Full while the half-made environment is there; 30 GB once it is gone.
+    monkeypatch.setattr(
+        vllm_managed,
+        "_free_bytes",
+        lambda _path: 0 if target.exists() else 30 * 1024**3,
+    )
     done = await _install(installer, _plan("0.35.0", compiler))
     assert done.state is State.failed
+    assert "(30.0 GB free now)" in done.error, done.error
     assert "filled up while vLLM 0.35.0 installed" in done.error
     assert "Free space, then install again" in done.error
     assert not ManagedStore(tmp_path / "engines", EngineKind.vllm).build_dir("0.35.0").exists()
@@ -317,7 +455,7 @@ def test_a_missing_compiler_stops_the_install(
 ) -> None:
     """No compiler set and none on PATH: the plan is refused with the
     words the page shows, so nothing is fetched or run."""
-    monkeypatch.setattr(vllm_managed.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(vllm_managed.shutil, "which", lambda _name, path=None: None)
     refused = vllm_managed.plan(CUDA, version=None, get_config=_config(), compiler=None)
     assert isinstance(refused, Unavailable)
     assert refused.reason == vllm_managed.COMPILER_MISSING
@@ -336,7 +474,7 @@ async def test_an_installer_given_no_compiler_runs_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Windows runners carry a gcc on PATH: this machine has none.
-    monkeypatch.setattr(vllm_managed.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(vllm_managed.shutil, "which", lambda _name, path=None: None)
     uv = FakeUv(tmp_path / "uv")
     offer = vllm_managed.plan(
         CUDA, version=None, get_config=_config(), compiler=None, require_compiler=False
@@ -351,7 +489,7 @@ def test_the_compiler_on_path_is_offered_and_the_setting_wins(
     tmp_path: Path, compiler: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
-        vllm_managed.shutil, "which", lambda name: compiler if name == "gcc" else None
+        vllm_managed.shutil, "which", lambda name, path=None: compiler if name == "gcc" else None
     )
     assert vllm_managed.find_compiler(_config()) == str(Path(compiler).absolute())
     assert vllm_managed.find_compiler(_config(vllmCCompiler="/opt/clang/bin/clang")) == (
@@ -360,7 +498,16 @@ def test_the_compiler_on_path_is_offered_and_the_setting_wins(
 
 
 @pytest.mark.parametrize(
-    "version", ["latest", "0.35.0 --index-url http://x", "../0.35.0", "0.35", "0.35.0+rocm"]
+    "version",
+    [
+        "latest",
+        "0.35.0 --index-url http://x",
+        "../0.35.0",
+        "0.35",
+        "0.35.0+rocm",
+        # Digits, but not ASCII ones: Python's `\d` takes them.
+        "\u0663.\u0663.\u0663",
+    ],
 )
 def test_a_version_that_is_not_a_release_is_refused(version: str, compiler: str) -> None:
     refused = vllm_managed.plan(CUDA, version=version, get_config=_config(), compiler=compiler)
@@ -496,6 +643,13 @@ def test_source_decides_between_eugenes_vllm_and_my_own(
     # My own vLLM never quietly runs Eugene's.
     with pytest.raises(SpawnPlanError, match="vllmBinary"):
         _planner({"flags": {"source": "binary"}}).plan()
+    # Where Eugene installs no vLLM, a profile set to its vLLM is told so,
+    # and not to install it on the Engines page.
+    monkeypatch.setattr(vllm_managed, "offered_here", lambda: False)
+    with pytest.raises(SpawnPlanError) as refused:
+        _planner({"flags": {"source": "managed"}}).plan()
+    assert "Linux only" in str(refused.value)
+    assert "Install vLLM on this machine's Engines page" not in str(refused.value)
 
 
 # --- the install route ------------------------------------------------------------
@@ -516,7 +670,7 @@ def _route(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[vllm_managed
     monkeypatch.setenv("EUGENE_PLEXUS_AGENT_ENGINE_ROOT", str(tmp_path / "engines"))
     monkeypatch.setattr(runtimes, "detect_host", lambda: CUDA)
     monkeypatch.setattr(vllm_managed.VllmInstaller, "start", start)
-    monkeypatch.setattr(vllm_managed.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(vllm_managed.shutil, "which", lambda _name, path=None: None)
     runtimes._VLLM_MANAGED.clear()
     yield started
     runtimes._VLLM_MANAGED.clear()

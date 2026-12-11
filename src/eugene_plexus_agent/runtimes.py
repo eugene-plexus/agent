@@ -468,6 +468,12 @@ class _RuntimePlanner:
             return self._adapter.resolve_binary(self.spec, configured=configured)
         source = (self.spec.flags or {}).get(vllm_container.KEY_SOURCE)
         if source == SOURCE_MANAGED:
+            if not vllm_managed.offered_here():
+                raise EngineUnavailableError(
+                    "This model runs the vLLM Eugene installs, and Eugene installs vLLM on "
+                    "Linux only. Set its Source to Official container image, or to My own vLLM "
+                    "with `vllmBinary` set"
+                )
             own = self._adapter.managed_store().current(runtime=self.spec.name)
             if own is None:
                 raise EngineUnavailableError(
@@ -2426,6 +2432,40 @@ _INSTALLERS: dict[EngineKind, EngineInstaller] = {}
 
 #: Row 73: the managed vLLM install, beside the image pull (`_INSTALLERS`).
 _VLLM_MANAGED: list[vllm_managed.VllmInstaller] = []
+
+
+def running_vllm_versions(app: Any) -> set[str]:
+    """The vLLM versions this node's runtimes run now, as the supervisor
+    reports them (`engineVersion`): a version a process runs from is never
+    removed (row 73)."""
+    state = getattr(app.state, "agent_state", None)
+    supervisor = getattr(app.state, "runtime_supervisor", None)
+    if state is None or supervisor is None:
+        return set()
+    found: set[str] = set()
+    for spec in state.list_runtime_specs():
+        if spec.engine is not EngineKind.vllm or not supervisor.is_running(spec.name):
+            continue
+        version = getattr(supervisor.compose(spec), "engineVersion", None)
+        if version:
+            found.add(str(version))
+    return found
+
+
+def record_vllm_compiler(state: Any, plan: Any) -> None:
+    """Record the C compiler a managed vLLM install uses as `vllmCCompiler`,
+    so the setting reads back as the compiler in effect and every vLLM
+    start gets it as CC (call 73-C1). Every install records it: the Engines
+    page's, a one-click run's and an update's."""
+    if not isinstance(plan, vllm_managed.VllmPlan) or not plan.compiler:
+        return
+    if state.get_config(vllm_managed.CONFIG_COMPILER) == plan.compiler:
+        return
+    from ._generated.common_models import ConfigUpdateRequest
+
+    state.apply_config_patch(
+        ConfigUpdateRequest.model_validate({vllm_managed.CONFIG_COMPILER: plan.compiler})
+    )
 
 
 def vllm_installers() -> list[EngineInstaller]:

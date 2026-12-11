@@ -83,6 +83,9 @@ class Fleet:
     def get_config(self, key: str) -> Any:
         return self.config.get(key)
 
+    def apply_config_patch(self, request: Any) -> Any:
+        self.config.update(request.model_dump(exclude_unset=True))
+
     def is_running(self, name: str) -> bool:
         return name in self.running
 
@@ -204,6 +207,121 @@ async def test_keep_previous_off_removes_the_old_vllm_after_the_move(tmp_path: P
     rollout = await _ended(rollouts)
     assert rollout.state is EngineRolloutState.done, rollout.message
     assert [b.version for b in store.list_builds()] == ["0.35.0"]
+
+
+async def test_a_runtime_left_on_the_old_vllm_keeps_it(tmp_path: Path) -> None:
+    """Keep previous off, and one runtime did not move (its drain ended
+    early): the version it runs from stays."""
+    rollouts, store, fleet = _setup(tmp_path, [_spec("qwen"), _spec("slow")], bad=set())
+    fleet.config[vllm_managed.CONFIG_KEEP_PREVIOUS] = False
+    moving = rollouts._move
+
+    async def move(store: Any, rollout: Any, runtime: Any, new: Any, when: Any) -> None:
+        if runtime.name == "slow":
+            rollouts._runtime(rollout, runtime, EngineRolloutRuntimeState.skipped, "drain ended")
+            return
+        await moving(store, rollout, runtime, new, when)
+
+    rollouts._move = move  # type: ignore[method-assign]
+    await rollouts.start(ENGINE, EngineRolloutRequest(version="0.35.0"))
+    rollout = await _ended(rollouts)
+    assert rollout.state is EngineRolloutState.done, rollout.message
+    assert fleet.running == {"qwen": "0.35.0", "slow": "0.34.0"}
+    assert {b.version for b in store.list_builds()} == {"0.34.0", "0.35.0"}
+
+
+async def test_an_update_with_no_model_running_applies_keep_previous(tmp_path: Path) -> None:
+    rollouts, store, fleet = _setup(tmp_path, [], bad=set())
+    fleet.config[vllm_managed.CONFIG_KEEP_PREVIOUS] = False
+    await rollouts.start(ENGINE, EngineRolloutRequest(version="0.35.0"))
+    rollout = await _ended(rollouts)
+    assert rollout.state is EngineRolloutState.done, rollout.message
+    assert [b.version for b in store.list_builds()] == ["0.35.0"]
+
+
+async def test_update_without_a_version_plans_with_this_machines_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Engines page's Update names no version. With nothing staged, the
+    plan must read the compiler and the package index set here: a compiler
+    outside PATH and an expert's index on a machine with no GPU."""
+    from eugene_plexus_agent import runtimes
+    from eugene_plexus_agent._generated.models import Accelerator, HostAccelerator, Os
+
+    rollouts, store, fleet = _setup(tmp_path, [_spec("qwen")], bad=set())
+    import shutil
+
+    shutil.rmtree(store.build_dir("0.35.0"))
+    cc = tmp_path / "opt" / "cc"
+    cc.parent.mkdir()
+    cc.write_text("#!/bin/sh\n", encoding="utf-8")
+    cc.chmod(0o755)
+    fleet.config[vllm_managed.CONFIG_COMPILER] = str(cc)
+    fleet.config[vllm_managed.CONFIG_INDEX] = "http://127.0.0.1:1/simple"
+    monkeypatch.setattr(vllm_managed, "offered_here", lambda: True)
+    monkeypatch.setattr(vllm_managed.shutil, "which", lambda _name, path=None: None)
+    monkeypatch.setattr(
+        runtimes,
+        "detect_host",
+        lambda: HostAccelerator(os=Os.linux, accelerator=Accelerator.none),
+    )
+    started = []
+
+    class Installer:
+        running = False
+        running_versions = staticmethod(set)
+
+        def start(self, plan: Any) -> None:
+            started.append(plan)
+
+        async def wait(self) -> Any:
+            return SimpleNamespace(state="failed", error="stopped by the test")
+
+    monkeypatch.setattr(runtimes, "installer_for", lambda *a, **k: Installer())
+    await rollouts.start(ENGINE, None)
+    rollout = await _ended(rollouts)
+    assert [p.version for p in started] == [vllm_managed.pins().vllm], rollout.message
+    assert started[0].recipe.index == "http://127.0.0.1:1/simple"
+    assert started[0].compiler == str(cc)
+
+
+async def test_an_update_records_the_compiler_its_install_used(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The page shows the compiler in effect: an install an update starts
+    records the one it found on PATH, as the Engines page's does."""
+    from eugene_plexus_agent import runtimes
+    from eugene_plexus_agent._generated.models import Accelerator, HostAccelerator, Os
+
+    rollouts, _store, fleet = _setup(tmp_path, [_spec("qwen")], bad=set())
+    cc = tmp_path / "usr" / "cc"
+    cc.parent.mkdir()
+    cc.write_text("#!/bin/sh\n", encoding="utf-8")
+    cc.chmod(0o755)
+    monkeypatch.setattr(vllm_managed, "offered_here", lambda: True)
+    monkeypatch.setattr(vllm_managed, "find_compiler", lambda _get: str(cc))
+    monkeypatch.setattr(
+        runtimes,
+        "detect_host",
+        lambda: HostAccelerator(
+            os=Os.linux, accelerator=Accelerator.cuda, acceleratorVersion="13.0"
+        ),
+    )
+
+    class Installer:
+        running = False
+        running_versions = staticmethod(set)
+
+        def start(self, plan: Any) -> None:
+            pass
+
+        async def wait(self) -> Any:
+            return SimpleNamespace(state="failed", error="stopped by the test")
+
+    monkeypatch.setattr(runtimes, "installer_for", lambda *a, **k: Installer())
+    await rollouts.start(ENGINE, EngineRolloutRequest(version="0.36.0"))
+    await _ended(rollouts)
+    assert fleet.config.get(vllm_managed.CONFIG_COMPILER) == str(cc)
 
 
 async def test_the_container_and_my_own_vllm_are_not_moved(tmp_path: Path) -> None:

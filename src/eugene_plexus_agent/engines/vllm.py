@@ -1350,11 +1350,11 @@ _EXIT_EXPLANATIONS: tuple[tuple[str, str], ...] = (
     ),
     (
         "Python.h: No such file or directory",
-        "vLLM died because this host has no Python development headers. "
-        "Triton compiles a CPython extension at first use and needs "
-        "`Python.h` for the interpreter behind the engine: "
-        "`apt install python3-dev` (matching the engine's own Python "
-        "version).",
+        "vLLM died because the Python it runs on has no development headers "
+        "(`Python.h`). Triton compiles a CPython extension at first use and "
+        "needs them. The vLLM Eugene installs brings its own Python with "
+        "headers; for your own vLLM, install the headers for the Python "
+        "version it runs on.",
     ),
     (
         "Could not find nvcc",

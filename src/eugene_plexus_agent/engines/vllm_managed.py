@@ -55,6 +55,7 @@ import shutil
 import signal
 import sys
 from collections import deque
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -108,7 +109,7 @@ INDEX_INSTALL_BYTES = 2 * 1024**3
 
 #: A version a person may ask for: a plain release, never a path, a URL, an
 #: operator or a local tag. It becomes a requirement and a folder name.
-_VERSION = re.compile(r"\d+\.\d+\.\d+(?:\.\d+)?(?:(?:a|b|rc)\d+)?(?:\.post\d+)?")
+_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?")
 
 _OUTPUT_TAIL_LINES = 40
 UV_DIR = "uv"
@@ -149,11 +150,18 @@ def pins() -> Pins:
     )
 
 
-def offered_here() -> bool:
-    """Whether this operating system gets the managed install: Linux only.
-    vLLM has no Windows build (the container is the way there, row 42), and
-    Apple silicon is a separate project."""
+def _on_linux() -> bool:
     return sys.platform.startswith("linux")
+
+
+def offered_here() -> bool:
+    """Whether this machine gets the managed install: Linux, and not Eugene
+    inside a container. vLLM has no Windows build (the container is the way
+    there, row 42), Apple silicon is a separate project, and an Eugene in a
+    container has no compiler and no GPU libraries of its own."""
+    from .. import container_runtime
+
+    return _on_linux() and not container_runtime._inside_a_container()
 
 
 # --------------------------------------------------------------------------- #
@@ -274,8 +282,16 @@ def find_compiler(get_config: Any) -> str | None:
     configured = get_config(CONFIG_COMPILER) if get_config is not None else None
     if isinstance(configured, str) and configured.strip():
         return configured.strip()
+    from .. import exec_trust
+
+    # Eugene's own account looks only in folders nobody else can change, as
+    # it does for an engine's own programs (row 8c).
+    try:
+        search = exec_trust.search_path()
+    except exec_trust.Untrusted:
+        return None
     for name in COMPILER_NAMES:
-        found = shutil.which(name)
+        found = shutil.which(name) if search is None else shutil.which(name, path=search)
         if found:
             return str(Path(found).absolute())
     return None
@@ -290,6 +306,15 @@ def compiler_problem(path: str) -> str | None:
         return f"The C compiler {path} is not there. {COMPILER_MISSING}"
     if os.name != "nt" and not os.access(candidate, os.X_OK):
         return f"The C compiler {path} cannot be run by Eugene's account."
+    from .. import exec_trust
+
+    if exec_trust.own_account():
+        # Every vLLM start runs it: the same check `vllmBinary` gets (row 8).
+        why = exec_trust.untrusted(
+            candidate, instead="point Eugene at a compiler in a system folder, such as /usr/bin"
+        )
+        if why is not None:
+            return why
     return None
 
 
@@ -411,14 +436,22 @@ def _same_release(found: str | None, asked: str) -> bool:
 # --------------------------------------------------------------------------- #
 
 
-def prune(store: ManagedStore, *, keep_previous: bool, installing: str | None = None) -> list[str]:
-    """Keep the version in use, every version a runtime is held on, and one
-    other: `installing` when an install is about to add it, else the previous
+def prune(
+    store: ManagedStore,
+    *,
+    keep_previous: bool,
+    installing: str | None = None,
+    running: Iterable[str] = (),
+) -> list[str]:
+    """Keep the version in use, every version a runtime is held on or runs
+    now (`running`, as the supervisor reports it), and one other:
+    `installing` when an install is about to add it, else the previous
     version (when `keep_previous`). Returns what went."""
     record = store.in_use()
     builds = store.list_builds()
     keep = {v for v in (record.version,) if v}
     keep.update(entry.version for entry in record.runtimes.values())
+    keep.update(v for v in running if v)
     if record.version is None and builds:
         keep.add(builds[0].version)
     if installing is not None:
@@ -444,6 +477,18 @@ def prune(store: ManagedStore, *, keep_previous: bool, installing: str | None = 
     return removed
 
 
+def keeps_previous(get_config: Any) -> bool:
+    """`vllmKeepPrevious`, on unless the owner turned it off."""
+    value = get_config(CONFIG_KEEP_PREVIOUS) if callable(get_config) else None
+    return value is not False
+
+
+def tidy(store: ManagedStore, get_config: Any, running: Iterable[str] = ()) -> list[str]:
+    """Apply the retention rule outside an install: after an update moves
+    the version in use, and when the owner turns `vllmKeepPrevious` off."""
+    return prune(store, keep_previous=keeps_previous(get_config), running=running)
+
+
 def _remove_unfinished_builds(store: ManagedStore, installing: str) -> list[str]:
     removed: list[str] = []
     try:
@@ -451,6 +496,8 @@ def _remove_unfinished_builds(store: ManagedStore, installing: str) -> list[str]
     except OSError:
         return removed
     for entry in entries:
+        if entry.is_dir() and not entry.is_symlink():
+            _stop_orphan_uv(entry)
         if (
             entry.name == installing
             or entry.is_symlink()
@@ -628,6 +675,8 @@ async def _run(
         stderr=asyncio.subprocess.STDOUT,
         start_new_session=os.name != "nt",
     )
+    with contextlib.suppress(OSError):
+        (cwd / _UV_PID).write_text(str(proc.pid), encoding="utf-8")
     tail: deque[str] = deque(maxlen=_OUTPUT_TAIL_LINES)
     try:
         assert proc.stdout is not None
@@ -640,6 +689,8 @@ async def _run(
                 tail.append(text)
                 progress.message = text[-200:]
         code = await proc.wait()
+        with contextlib.suppress(OSError):
+            (cwd / _UV_PID).unlink()
     except asyncio.CancelledError:
         _kill(proc)
         with contextlib.suppress(BaseException):
@@ -654,6 +705,39 @@ def _kill(proc: asyncio.subprocess.Process) -> None:
             os.killpg(proc.pid, signal.SIGKILL)
         else:
             proc.kill()
+
+
+#: The uv a build's install runs, by process ID, so a later install can end
+#: one that an agent stopped mid-install left running.
+_UV_PID = ".uv.pid"
+
+
+def _stop_orphan_uv(folder: Path) -> None:
+    """End a uv that an earlier install of `folder` left running. It ran in
+    its own session (`start_new_session`), so the agent's stop never reached
+    it. Only a process whose command line names this folder is ended."""
+    marker = folder / _UV_PID
+    try:
+        pid = int(marker.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return
+    if sys.platform != "win32" and pid > 1:
+        try:
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ")
+        except OSError:
+            cmdline = b""
+        if str(folder).encode() in cmdline:
+            log.warning("ending uv %d, left running by an install of %s", pid, folder)
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pid, signal.SIGKILL)
+            for _ in range(100):
+                if not Path(f"/proc/{pid}").exists():
+                    break
+                import time
+
+                time.sleep(0.05)
+    with contextlib.suppress(OSError):
+        marker.unlink()
 
 
 def _remove_unfinished(target: Path) -> None:
@@ -675,10 +759,9 @@ class VllmInstaller(EngineInstaller):
         #: A test's uv; None fetches the pinned one.
         self._uv = uv
         self.get_config = get_config
-
-    def _keep_previous(self) -> bool:
-        value = self.get_config(CONFIG_KEEP_PREVIOUS) if self.get_config is not None else None
-        return value is not False
+        #: The vLLM versions runtimes run now (the supervisor's
+        #: `engineVersion`), set by whoever starts an install: never removed.
+        self.running_versions: Callable[[], set[str]] = set
 
     def start(self, plan: VllmPlan) -> EngineInstall:  # type: ignore[override]
         if self.running:
@@ -748,7 +831,10 @@ class VllmInstaller(EngineInstaller):
         # Room first: the previous version goes (two are kept), then the
         # free space is measured against what the install needs.
         self._store.pin_current()
-        await asyncio.to_thread(prune, self._store, keep_previous=False, installing=plan.version)
+        running = self.running_versions()
+        await asyncio.to_thread(
+            prune, self._store, keep_previous=False, installing=plan.version, running=running
+        )
         free = await asyncio.to_thread(_free_bytes, target)
         if free < recipe.need_bytes:
             raise AcquisitionError(
@@ -758,7 +844,8 @@ class VllmInstaller(EngineInstaller):
             )
         uv = self._uv or await asyncio.to_thread(ensure_uv, self._root, progress)
         # A folder left by a crash part-way has no install.json and is
-        # nobody's: it goes.
+        # nobody's: its uv is ended, and it goes.
+        await asyncio.to_thread(_stop_orphan_uv, target)
         await asyncio.to_thread(_remove_quietly, target)
         await asyncio.to_thread(target.mkdir, parents=True)
         env = _uv_environment(target)
@@ -773,6 +860,9 @@ class VllmInstaller(EngineInstaller):
             progress=progress,
         )
         if code != 0:
+            # The half-made environment goes first, so a full disk's message
+            # says the space there is once it is gone.
+            await asyncio.to_thread(_remove_unfinished, target)
             raise AcquisitionError(
                 explain_uv_failure(out, version=plan.version, recipe=recipe, directory=target)
             )
@@ -793,6 +883,9 @@ class VllmInstaller(EngineInstaller):
             argv += ["--index", recipe.index]
         code, out = await _run(argv, env=env, cwd=target, progress=progress)
         if code != 0:
+            # The half-made environment goes first, so a full disk's message
+            # says the space there is once it is gone.
+            await asyncio.to_thread(_remove_unfinished, target)
             raise AcquisitionError(
                 explain_uv_failure(out, version=plan.version, recipe=recipe, directory=target)
             )
@@ -841,11 +934,14 @@ class VllmInstaller(EngineInstaller):
         in_use = self._store.in_use().version
         if in_use is None or all(b.version != in_use for b in self._store.list_builds()):
             self._store.set_in_use(plan.version)
+        # The version in use, this one and what runs now. An install never
+        # keeps a third: the previous version went before it began.
         await asyncio.to_thread(
             prune,
             self._store,
-            keep_previous=self._keep_previous(),
+            keep_previous=False,
             installing=plan.version,
+            running=self.running_versions(),
         )
 
 

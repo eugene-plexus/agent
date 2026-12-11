@@ -500,8 +500,11 @@ class EngineRollouts:
         if version is None:
             from .runtimes import plan_for
 
-            # Upstream is read in a thread: it may take seconds.
-            latest = await asyncio.to_thread(plan_for, engine)
+            # Upstream is read in a thread: it may take seconds. With this
+            # machine's settings: vLLM's compiler and package index (row 73).
+            latest = await asyncio.to_thread(
+                plan_for, engine, get_config=getattr(self._state(), "get_config", None)
+            )
             version = getattr(latest, "version", None)
             if version is None:
                 raise RolloutError(
@@ -615,6 +618,7 @@ class EngineRollouts:
                 record.version == rollout.version and not record.runtimes
             ):
                 store.set_in_use(rollout.version)
+                self._tidy(store, rollout)
                 self._end(rollout, EngineRolloutState.done, f"{rollout.version} is in use.")
                 return
             if not rollout.runtimes:
@@ -626,6 +630,7 @@ class EngineRollouts:
                 self._save()
             if not rollout.runtimes:
                 store.set_in_use(rollout.version)
+                self._tidy(store, rollout)
                 self._end(
                     rollout,
                     EngineRolloutState.done,
@@ -679,7 +684,12 @@ class EngineRollouts:
 
     async def _install(self, engine: EngineKind, rollout: EngineRollout) -> bool:
         """Get the build onto disk when it is not there. Whether to go on."""
-        from .runtimes import installer_for, plan_for
+        from .runtimes import (
+            installer_for,
+            plan_for,
+            record_vllm_compiler,
+            running_vllm_versions,
+        )
 
         if any(b.version == rollout.version for b in self.store_for(engine).list_builds()):
             return True
@@ -701,6 +711,9 @@ class EngineRollouts:
             if reason is not None:
                 self._end(rollout, EngineRolloutState.failed, f"{rollout.version}: {reason}")
                 return False
+            if engine is EngineKind.vllm:
+                record_vllm_compiler(self._state(), plan)
+                installer.running_versions = lambda: running_vllm_versions(self.app)  # type: ignore[attr-defined]
             installer.start(plan)  # type: ignore[arg-type]
         done = await installer.wait()
         if done is None or done.state is not State.done:
@@ -1124,6 +1137,21 @@ class EngineRollouts:
         rollout.message = self._progress(rollout)
         self._save()
 
+    def _tidy(self, store: ManagedStore, rollout: EngineRollout) -> None:
+        """Row 73: vLLM is 10 to 15 GB a copy. Once the version in use moves,
+        the previous one stays only while `vllmKeepPrevious` is on, and a
+        version any runtime still runs from stays whatever it says."""
+        if rollout.engine is not EngineKind.vllm:
+            return
+        from .engines import vllm_managed
+        from .runtimes import running_vllm_versions
+
+        vllm_managed.tidy(
+            store,
+            getattr(self._state(), "get_config", None),
+            running_vllm_versions(self.app),
+        )
+
     def _finish(self, store: ManagedStore, rollout: EngineRollout) -> None:
         moved = [r for r in rollout.runtimes if r.state is EngineRolloutRuntimeState.moved]
         held = [r for r in rollout.runtimes if r.state is EngineRolloutRuntimeState.held]
@@ -1131,16 +1159,7 @@ class EngineRollouts:
         old = rollout.from_ or "the build in use"
         if moved or not held:
             store.set_in_use(rollout.version)
-            if rollout.engine is EngineKind.vllm:
-                # Row 73: 10 to 15 GB a copy. The previous version stays only
-                # while `vllmKeepPrevious` is on.
-                from .engines import vllm_managed
-
-                get_config = getattr(self._state(), "get_config", None)
-                keep = (
-                    get_config(vllm_managed.CONFIG_KEEP_PREVIOUS) if callable(get_config) else None
-                )
-                vllm_managed.prune(store, keep_previous=keep is not False)
+            self._tidy(store, rollout)
             message = f"{rollout.version} is in use."
             if held:
                 names = ", ".join(r.name for r in held)

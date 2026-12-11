@@ -38,8 +38,10 @@ from .._generated.common_models import (
     ConfigUpdateRequest,
     ConfigUpdateResult,
 )
-from .._generated.models import LibraryFolderCheckRequest, LibraryFolderReach
+from .._generated.models import EngineKind, LibraryFolderCheckRequest, LibraryFolderReach
 from ..admission import model_size_bytes
+from ..engines import vllm_managed
+from ..engines.acquisition import ManagedStore, engine_root
 from ..state import AgentState
 from ..trust import MAX_AGE_HOURS_KEY, NOT_ENFORCED, frozen_refusal, max_age_hours
 from .runtimes import (
@@ -650,7 +652,12 @@ async def patch_config(request: Request, body: ConfigUpdateRequest) -> ConfigUpd
     body, folder_rejection = await _check_overrides_name_folders(request, body)
     body, copy_dir_rejection = await _check_copy_dir_outside_library(request, body)
     body, credential_rejection = _seal_share_credentials(request, body)
+    body, compiler_rejection = _check_vllm_compiler(body)
     result = state.apply_config_patch(body)
+    if compiler_rejection is not None:
+        result.rejected.append(compiler_rejection)
+    if vllm_managed.CONFIG_KEEP_PREVIOUS in result.applied:
+        _tidy_vllm(request)
     if folder_rejection is not None:
         result.rejected.append(folder_rejection)
     if copy_dir_rejection is not None:
@@ -865,6 +872,36 @@ def _copy_dir_overlap(request: Request, directory: str) -> str | None:
         folder_roots=tuple(f.path for f in (cache.folders if cache is not None else None) or []),
     )
     return model_copies.copy_dir_overlap(settings, effective_rules_for(request))
+
+
+def _check_vllm_compiler(
+    body: ConfigUpdateRequest,
+) -> tuple[ConfigUpdateRequest, ConfigFieldError | None]:
+    """Row 73: every vLLM start runs `vllmCCompiler` as CC, so a path that is
+    not a compiler Eugene may run is refused, not stored (settings never
+    lie). Clearing it is always allowed. The rest of the patch applies."""
+    patch = body.model_dump(exclude_unset=True)
+    raw = patch.get(vllm_managed.CONFIG_COMPILER)
+    if not isinstance(raw, str) or not raw.strip():
+        return body, None
+    problem = vllm_managed.compiler_problem(raw.strip())
+    if problem is None:
+        return body, None
+    del patch[vllm_managed.CONFIG_COMPILER]
+    return ConfigUpdateRequest.model_validate(patch), ConfigFieldError(
+        key=vllm_managed.CONFIG_COMPILER, message=problem
+    )
+
+
+def _tidy_vllm(request: Request) -> None:
+    """Row 73: `vllmKeepPrevious` turned off removes the previous vLLM now,
+    unless a runtime runs from it, so the setting says what is on disk."""
+    from ..runtimes import running_vllm_versions
+
+    state: AgentState = request.app.state.agent_state
+    if not vllm_managed.keeps_previous(state.get_config):
+        store = ManagedStore(engine_root(), EngineKind.vllm)
+        vllm_managed.tidy(store, state.get_config, running_vllm_versions(request.app))
 
 
 async def _check_copy_dir_outside_library(

@@ -897,7 +897,7 @@ def test_wsl_is_read_from_proc_version_not_the_environment(monkeypatch: Any) -> 
     ("tail", "expected"),
     [
         ("RuntimeError: Failed to find C compiler. Please specify", "vllmCCompiler"),
-        ("fatal error: Python.h: No such file or directory", "python3-dev"),
+        ("fatal error: Python.h: No such file or directory", "development headers"),
         ("RuntimeError: Could not find nvcc and default cuda_home=", "VLLM_USE_FLASHINFER_SAMPLER"),
         ("RuntimeError: UVA is not available", "VLLM_WSL2_ENABLE_PIN_MEMORY"),
     ],
@@ -912,6 +912,19 @@ def test_known_startup_deaths_name_their_fix(
     explanation = adapter.explain_exit(1, tail)
     assert explanation is not None
     assert expected in explanation
+
+
+def test_no_startup_death_names_a_distribution_package() -> None:
+    """Call 73-C1: a package name per distribution goes stale. What is
+    missing is said in words, never as a package or a package-manager
+    command."""
+    from eugene_plexus_agent.engines.vllm import _EXIT_EXPLANATIONS
+
+    packages = ("apt ", "dnf ", "yum ", "pacman ", "apk ", "zypper ", "build-essential")
+    for signature, explanation in _EXIT_EXPLANATIONS:
+        words = explanation.lower()
+        for name in (*packages, "python3-dev", "python3-devel"):
+            assert name not in words, (signature, name)
 
 
 def test_an_unrecognised_death_is_left_alone(adapter: VllmAdapter) -> None:
