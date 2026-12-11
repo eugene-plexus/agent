@@ -434,8 +434,36 @@ def prune(store: ManagedStore, *, keep_previous: bool, installing: str | None = 
             removed.append(build.version)
         except OSError as exc:
             log.warning("could not remove vLLM %s at %s: %s", build.version, build.directory, exc)
+    if installing is not None:
+        # The installer runs one install at a time, so a version folder with
+        # no install record here is one an earlier install never finished
+        # (the agent stopped mid-install): 10 GB nobody can use.
+        removed.extend(_remove_unfinished_builds(store, installing))
     if removed:
         log.info("removed vLLM %s, which nothing uses", ", ".join(removed))
+    return removed
+
+
+def _remove_unfinished_builds(store: ManagedStore, installing: str) -> list[str]:
+    removed: list[str] = []
+    try:
+        entries = list(store.directory.iterdir())
+    except OSError:
+        return removed
+    for entry in entries:
+        if (
+            entry.name == installing
+            or entry.is_symlink()
+            or not entry.is_dir()
+            or not _VERSION.fullmatch(entry.name)
+            or (entry / INSTALL_RECORD).exists()
+        ):
+            continue
+        try:
+            shutil.rmtree(entry)
+            removed.append(f"{entry.name} (unfinished)")
+        except OSError as exc:
+            log.warning("could not remove the unfinished vLLM at %s: %s", entry, exc)
     return removed
 
 

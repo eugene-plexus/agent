@@ -283,6 +283,23 @@ async def test_a_half_finished_install_is_never_current(tmp_path: Path, compiler
     assert current is not None and current.version == "0.35.0"
 
 
+async def test_an_install_clears_what_an_earlier_one_left_unfinished(
+    tmp_path: Path, compiler: str
+) -> None:
+    """An agent stopped mid-install leaves a version folder with no record:
+    the next install of any version removes it, and nothing else."""
+    store = ManagedStore(tmp_path / "engines", EngineKind.vllm)
+    leftover = store.build_dir("0.34.0") / "venv"
+    leftover.mkdir(parents=True)
+    other = store.directory / "notes"
+    other.mkdir()
+    uv = FakeUv(tmp_path / "uv")
+    done = await _install(_installer(tmp_path, uv), _plan("0.35.0", compiler))
+    assert done.state is State.done, done.error
+    assert not store.build_dir("0.34.0").exists()
+    assert other.is_dir()
+
+
 async def test_an_installed_version_is_not_installed_again(tmp_path: Path, compiler: str) -> None:
     """The environment a runtime may be running from is never rewritten."""
     uv = FakeUv(tmp_path / "uv")

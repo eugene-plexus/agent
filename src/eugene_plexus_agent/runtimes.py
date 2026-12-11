@@ -2595,7 +2595,10 @@ def _manual_reason(adapter: EngineAdapter, manual: ManualInstall | None) -> str:
     """Why we will not install a `manual` engine, written so the 422 from
     the install endpoint still tells the operator what to do."""
     parts = [
-        f"{adapter.kind.value} is installed by the operator, not by this agent: its unit "
+        # Row 73: Eugene installs vLLM where its builds run, on Linux.
+        "vllm is installed by the operator on this machine: Eugene installs vLLM on Linux only."
+        if adapter.kind is EngineKind.vllm
+        else f"{adapter.kind.value} is installed by the operator, not by this agent: its unit "
         f"of installation is a Python environment, which is not something we can fetch "
         f"and verify."
     ]
