@@ -148,7 +148,13 @@ def test_with_nothing_found_the_refusal_offers_the_container(
         _planner(model, tmp_path).plan()
 
 
-def test_install_with_variant_container_plans_a_pull(docker: FakeCli, tmp_path: Path) -> None:
+def test_install_with_variant_container_plans_a_pull(
+    docker: FakeCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from eugene_plexus_agent.engines import vllm_managed
+
+    # A Windows host: Eugene does not install vLLM there (row 73).
+    monkeypatch.setattr(vllm_managed, "offered_here", lambda: False)
     host = HostAccelerator(os=Os.windows, accelerator=Accelerator.cuda, acceleratorVersion="12.8")
     plan = runtimes.plan_for(EngineKind.vllm, variant="container", host=host)
     assert isinstance(plan, ImagePlan)

@@ -22,6 +22,10 @@ def test_get_config_schema_lists_expected_fields(authed_client: TestClient) -> N
         "vllmBinary",
         # Row 42: the image vLLM runs from (expert).
         "vllmContainerImage",
+        # Row 73: vLLM installed by Eugene.
+        "vllmCCompiler",
+        "vllmPackageIndex",
+        "vllmKeepPrevious",
         "mlxBinary",
         "kevPython",
         "strataServer",

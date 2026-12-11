@@ -682,6 +682,11 @@ def test_a_silent_load_past_its_budget_is_loading_with_last_error() -> None:
     assert supervisor.compose(spec).lastError is None
 
 
+def _binary_config(exe: Path) -> Any:
+    """A config that names `exe` for every key but row 73's compiler."""
+    return lambda key: None if key == "vllmCCompiler" else str(exe)
+
+
 def test_planner_passes_the_configured_binary_to_the_adapter(tmp_path: Path) -> None:
     """The install-wide `vllmBinary` reaches the spawn plan through the
     supervisor's config getter, read at plan time."""
@@ -690,7 +695,7 @@ def test_planner_passes_the_configured_binary_to_the_adapter(tmp_path: Path) -> 
     spec = RuntimeSpec.model_validate(
         {"name": "q", "engine": "vllm", "modelPath": "/models/Qwen3-8B", "port": 8090}
     )
-    planner = _RuntimePlanner(spec, VllmAdapter(), logging.getLogger("test"), lambda key: str(exe))
+    planner = _RuntimePlanner(spec, VllmAdapter(), logging.getLogger("test"), _binary_config(exe))
     plan = planner.plan()
     assert plan.argv[:3] == [str(exe), "serve", "/models/Qwen3-8B"]
     # A console script inherits the agent's cwd; only prebuilt llama.cpp
@@ -751,7 +756,7 @@ def test_adapter_env_defaults_lose_to_both_kinds_of_override(
         {"name": "q", "engine": "vllm", "modelPath": "/models/Qwen3-8B", "port": 8090}
     )
     plan = _RuntimePlanner(
-        spec, VllmAdapter(), logging.getLogger("test"), lambda key: str(exe)
+        spec, VllmAdapter(), logging.getLogger("test"), _binary_config(exe)
     ).plan()
     assert plan is not None
     assert plan.env["VLLM_WSL2_ENABLE_PIN_MEMORY"] == "1"
@@ -768,7 +773,7 @@ def test_adapter_env_defaults_lose_to_both_kinds_of_override(
         }
     )
     plan = _RuntimePlanner(
-        spec_override, VllmAdapter(), logging.getLogger("test"), lambda key: str(exe)
+        spec_override, VllmAdapter(), logging.getLogger("test"), _binary_config(exe)
     ).plan()
     assert plan is not None
     assert plan.env["VLLM_WSL2_ENABLE_PIN_MEMORY"] == "0"
@@ -777,7 +782,7 @@ def test_adapter_env_defaults_lose_to_both_kinds_of_override(
     #    shell is not fighting an invisible default.
     monkeypatch.setenv("VLLM_USE_FLASHINFER_SAMPLER", "1")
     plan = _RuntimePlanner(
-        spec, VllmAdapter(), logging.getLogger("test"), lambda key: str(exe)
+        spec, VllmAdapter(), logging.getLogger("test"), _binary_config(exe)
     ).plan()
     assert plan is not None
     assert plan.env["VLLM_USE_FLASHINFER_SAMPLER"] == "1"

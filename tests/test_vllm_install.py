@@ -332,7 +332,11 @@ def test_a_missing_compiler_stops_the_install(
     assert isinstance(offer, vllm_managed.VllmPlan) and offer.compiler is None
 
 
-async def test_an_installer_given_no_compiler_runs_nothing(tmp_path: Path) -> None:
+async def test_an_installer_given_no_compiler_runs_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Windows runners carry a gcc on PATH: this machine has none.
+    monkeypatch.setattr(vllm_managed.shutil, "which", lambda _name: None)
     uv = FakeUv(tmp_path / "uv")
     offer = vllm_managed.plan(
         CUDA, version=None, get_config=_config(), compiler=None, require_compiler=False
