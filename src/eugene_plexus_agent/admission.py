@@ -1003,6 +1003,51 @@ def drafting_bytes(
     return total
 
 
+def adapter_sizes(
+    spec: RuntimeSpec,
+    mappings: Sequence[PathRule],
+    sizer: Callable[[str], int | None],
+    copy_settings: model_copies.CopySettings | None = None,
+) -> list[tuple[str, int | None]]:
+    """The LoRA adapters a launch holds beside its model, each with its size where this
+    node opens it (row 61); None for one that could not be sized.
+
+    The file size is the count for both engines. llama.cpp loads every `--lora` in full.
+    vLLM reserves `--max-loras` slots of `--max-lora-rank` for each LoRA-able linear layer
+    of the model (`vllm/lora/layers/base_linear.py`, v0.35.0: `torch.zeros(max_loras, ...,
+    max_lora_rank)` in `lora_dtype`), inside its share of the card. That size follows from
+    the model's layer sizes, which only the engine knows, and for adapters of one rank
+    that cover the model's linear layers it is the adapters' own size, so the file size
+    stands in for it.
+    """
+    if spec.engine not in (EngineKind.llama_cpp, EngineKind.vllm) or not spec.adapters:
+        return []
+    sizes: list[tuple[str, int | None]] = []
+    for entry in spec.adapters:
+        local = resolve_model_path(entry.path, mappings).local_path
+        if copy_settings is not None:
+            local = model_copies.resolve_local_path(entry.path, mappings, copy_settings).path
+        sizes.append((entry.name, sizer(local)))
+    return sizes
+
+
+def adapter_words(sizes: Sequence[tuple[str, int | None]], *, shares: bool) -> str:
+    """What the adapters added, for the reason: which ones, and how much."""
+    if not sizes:
+        return ""
+    named = ", ".join(
+        f"{name} ({_gib(size)})" if size is not None else f"{name} (size unknown)"
+        for name, size in sizes
+    )
+    total = sum(size or 0 for _, size in sizes)
+    where = (
+        "vLLM keeps them in its share of the card"
+        if shares
+        else "llama.cpp loads each one in full beside the model"
+    )
+    return f" Adapters add {_gib(total)}: {named}; {where}, and their file size is counted above."
+
+
 def file_size_requirement(size_bytes: int, context_length: int) -> int:
     """What a launch needs, when the file's size is all we know.
 
@@ -1483,7 +1528,20 @@ async def check_admission(
         if not shares
         else 0
     )
-    fit_budget = max(budget - drafting, 0) if budget is not None else None
+    # Likewise a profile's LoRA adapters (row 61): the model's fit does not know them.
+    adapters = await asyncio.to_thread(adapter_sizes, spec, mappings, sizer, copy_settings)
+    adapters_total = sum(size or 0 for _, size in adapters)
+    for name, size in adapters:
+        if size is None:
+            warnings.append(f"adapter {name} could not be sized on disk")
+    adapter_text = adapter_words(adapters, shares=shares)
+    # A card-sharing engine compares the need with its share of the card, not with what is
+    # free, so the adapters are added to the need below instead.
+    fit_budget = (
+        max(budget - drafting - (0 if shares else adapters_total), 0)
+        if budget is not None
+        else None
+    )
 
     # Required bytes: the library when it answers, the file otherwise.
     required: int | None = None
@@ -1503,9 +1561,20 @@ async def check_admission(
             vram_total_bytes=total if shares else None,
         )
         if answer is not None:
-            required = answer.required_bytes + drafting
+            required = answer.required_bytes + drafting + adapters_total
             basis = AdmissionBasis.metadata
             fit = _library_verdict(answer.verdict) if budget is not None else AdmissionFit.unknown
+            if (
+                shares
+                and adapters_total
+                and utilization is not None
+                and total
+                and fit in (AdmissionFit.fits, AdmissionFit.tight)
+                and required > total * utilization
+            ):
+                # What the library judged covers the model and its cache; the adapters
+                # sit in the same share, so past it the launch does not start.
+                fit = AdmissionFit.no
             if answer.context_length is not None:
                 context_length = answer.context_length
             max_context_length = answer.max_context_length
@@ -1523,7 +1592,7 @@ async def check_admission(
             context_length = context_length or ASSUMED_CONTEXT_LENGTH
             # One allowance per card: each holds its own compute buffers.
             required = file_size_requirement(size, context_length) + OVERHEAD_BYTES * (cards - 1)
-            required += drafting
+            required += drafting + adapters_total
             fit = local_verdict(required, free=budget, total=total, ram_available=ram_available)
         else:
             warnings.append(f"{spec.modelPath} could not be sized on disk")
@@ -1617,7 +1686,7 @@ async def check_admission(
             f"admit on faith: {spec.modelPath} could not be fully measured against {where} "
             f"(free {_gib(free)} of {_gib(total)}; required {_gib(required)} by {basis_text})."
             f"{reserved_text} "
-            f"{held}"
+            f"{held}{adapter_text}"
         )
         warning: str | None = "; ".join(warnings) or "budget or size could not be measured"
     elif decision is AdmissionDecision.admit:
@@ -1633,7 +1702,7 @@ async def check_admission(
                 if not full_offload and fit is not AdmissionFit.fits
                 else ""
             )
-            + f".{share_text} {held}{slot_text}"
+            + f".{share_text} {held}{slot_text}{adapter_text}"
         )
         warning = "; ".join(warnings) or None
     else:
@@ -1675,7 +1744,7 @@ async def check_admission(
             f"refuse: {spec.modelPath} needs about {_gib(required)}{ctx_text} ({basis_text}) but "
             f"{where} {has} {_gib(free)} free of {_gib(total)}{between};{reserved_text} "
             f"verdict {fit.value}.{share_text}{fits_up_to} "
-            f"{held}{slot_text}{cache_text} {fix}"
+            f"{held}{slot_text}{cache_text}{adapter_text} {fix}"
         )
         warning = "; ".join(warnings) or None
 

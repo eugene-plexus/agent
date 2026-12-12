@@ -512,6 +512,96 @@ async def test_drafting_is_counted_as_measured(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.anyio
+async def test_a_profiles_adapters_add_their_file_size(tmp_path: Path) -> None:
+    """Row 61 follow-up: llama.cpp loads every `--lora` in full, so a profile with
+    two adapters needs their combined size more than the same profile with none,
+    and the reason names them, so the person sees why the number moved."""
+    model = _model(tmp_path, 2 * GIB)
+    shakespeare = str(tmp_path / "shakespeare.gguf")
+    pirate = str(tmp_path / "pirate.gguf")
+    _SIZES[shakespeare] = GIB
+    _SIZES[pirate] = GIB // 2
+
+    async def ask(**spec: object):  # type: ignore[no-untyped-def]
+        return await check_admission(
+            _spec(model, flags={"reuseRepeatedText": False}, **spec),
+            snapshot=fake_devices(free=24 * GIB, total=32 * GIB),
+            library=None,
+            running=[],
+        )
+
+    without = await ask()
+    with_two = await ask(
+        adapters=[
+            {"name": "shakespeare", "path": shakespeare},
+            {"name": "pirate", "path": pirate},
+        ]
+    )
+    assert (with_two.requiredBytes or 0) - (without.requiredBytes or 0) == GIB + GIB // 2
+    assert "shakespeare" in with_two.reason and "pirate" in with_two.reason
+    assert "1.5 GiB" in with_two.reason
+    assert "Adapters add" not in without.reason
+
+
+@pytest.mark.anyio
+async def test_adapters_are_added_to_the_librarys_answer_and_taken_off_its_budget(
+    tmp_path: Path,
+) -> None:
+    """The library's fit covers the model alone, as it does for drafting: the
+    adapters come off the budget it is asked about and onto what is required."""
+    model = _model(tmp_path, 2 * GIB)
+    adapter = str(tmp_path / "style.gguf")
+    _SIZES[adapter] = 3 * GIB
+    library = _FakeLibrary(LibraryFit(required_bytes=10 * GIB, verdict="fits", context_length=4096))
+    result = await check_admission(
+        _spec(
+            model,
+            flags={"reuseRepeatedText": False},
+            adapters=[{"name": "style", "path": adapter}],
+        ),
+        snapshot=fake_devices(free=24 * GIB, total=32 * GIB),
+        library=library,
+        running=[],
+    )
+    assert result.requiredBytes == 13 * GIB
+    assert library.calls[0]["vram_bytes"] == 21 * GIB
+    assert "style" in result.reason
+
+
+@pytest.mark.anyio
+async def test_a_vllm_share_that_the_adapters_overflow_is_refused(tmp_path: Path) -> None:
+    """vLLM holds adapter slots inside its share of each card, so adapters the share
+    cannot hold beside the model and its cache are `no`, as the weights would be."""
+    model = _model(tmp_path, 2 * GIB)
+    big = str(tmp_path / "big.safetensors")
+    _SIZES[big] = 4 * GIB
+    flags = {"gpuMemoryUtilization": 0.5}  # half of 32 GiB: 16 GiB
+    library = _FakeLibrary(LibraryFit(required_bytes=10 * GIB, verdict="fits", context_length=4096))
+    alone = await check_admission(
+        _spec(model, engine=EngineKind.vllm, flags=flags),
+        snapshot=fake_devices(free=24 * GIB, total=32 * GIB),
+        library=library,
+        running=[],
+    )
+    assert alone.fit is AdmissionFit.fits
+    with_adapters = await check_admission(
+        _spec(
+            model,
+            engine=EngineKind.vllm,
+            flags=flags,
+            adapters=[{"name": "a", "path": big}, {"name": "b", "path": big}],
+        ),
+        snapshot=fake_devices(free=24 * GIB, total=32 * GIB),
+        library=library,
+        running=[],
+    )
+    assert with_adapters.requiredBytes == 18 * GIB
+    assert with_adapters.fit is AdmissionFit.no
+    assert with_adapters.decision is AdmissionDecision.refuse
+    assert "a" in with_adapters.reason and "8.0 GiB" in with_adapters.reason
+
+
 # --- prompt caches count against system memory (row 9, PC7) -------------------
 
 
