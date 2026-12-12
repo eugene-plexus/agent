@@ -518,9 +518,14 @@ def test_the_companion_learns_how_this_node_opens_each_library_folder(
 # library#28: how sd-server applies a LoRA decides what the stack costs in card memory.
 
 
-def _argv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **fields: Any) -> list[str]:
+def _argv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str | None = None, **fields: Any
+) -> list[str]:
     monkeypatch.setattr(sd_cpp, "engine_root", lambda: tmp_path / "engines")
-    return SdCppAdapter().build_argv(_spec(**fields), _binary(tmp_path), 8500)
+    binary = _binary(tmp_path)
+    return SdCppAdapter().build_argv(
+        _spec(**fields), DiscoveredBinary(binary.path, binary.origin, version), 8500
+    )
 
 
 def test_an_unset_lora_apply_mode_starts_sd_server_at_runtime(
@@ -563,3 +568,37 @@ def test_the_lora_apply_mode_field_says_what_is_in_effect() -> None:
 def test_a_part_may_not_become_the_lora_apply_flag() -> None:
     problem = SdCppAdapter().declaration_problem(_spec(slots={"lora_apply_mode": "/lib/x.gguf"}))
     assert problem is not None and "--lora-apply-mode" in problem
+
+
+@pytest.mark.parametrize(
+    ("version", "unset", "merged", "runtime"),
+    [
+        # master-1206 (measured) and every build before the rename know only the old names.
+        ("master-1206-baf0da0", "at_runtime", "immediately", "at_runtime"),
+        ("master-1213-4e1f8e1", "at_runtime", "immediately", "at_runtime"),
+        # master-1217 is the first published build with the rename (upstream bdf4642); the
+        # old names are deprecated aliases there, so the build's own names are passed.
+        ("master-1217-e3a0da8", "forward", "merge", "forward"),
+        ("master-1233-571e42f", "forward", "merge", "forward"),
+        # A build whose version is not known keeps the spelling every build has taken so far.
+        (None, "at_runtime", "immediately", "at_runtime"),
+        ("local-build", "at_runtime", "immediately", "at_runtime"),
+    ],
+)
+def test_the_apply_mode_is_spelled_as_the_installed_build_names_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    version: str | None,
+    unset: str,
+    merged: str,
+    runtime: str,
+) -> None:
+    def mode(**flags: Any) -> str:
+        argv = _argv(tmp_path, monkeypatch, version, flags=flags)
+        assert argv.count("--lora-apply-mode") == 1
+        return argv[argv.index("--lora-apply-mode") + 1]
+
+    assert mode() == unset
+    assert mode(loraApplyMode="at_runtime") == runtime
+    assert mode(loraApplyMode="immediately") == merged
+    assert mode(loraApplyMode="auto") == "auto"

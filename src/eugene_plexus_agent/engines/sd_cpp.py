@@ -432,7 +432,7 @@ class SdCppAdapter(EngineAdapter):
         argv.append("--eager-load")
         for root in self.model_roots(spec):
             argv += ["--model-dir", root]
-        argv += _flag_argv(spec.flags or {})
+        argv += _flag_argv(spec.flags or {}, binary.version)
         if spec.extraArgs:
             argv += list(spec.extraArgs)
         return argv
@@ -908,12 +908,33 @@ def lora_apply_mode(flags: Mapping[str, object] | None) -> str:
     return str(value) if value not in (None, "") else LORA_APPLY_DEFAULT
 
 
-def _flag_argv(flags: Mapping[str, object]) -> list[str]:
+#: Upstream renamed the modes in bdf4642 (2026-12-09, #2559): `merge` and `forward`
+#: replace `immediately` and `at_runtime`, which stay as deprecated aliases "removed
+#: in a future release" (`docs/models/lora.md`, `str_to_lora_apply_mode`). Builds
+#: before it know only the old names. The first published build with it is
+#: master-1217-e3a0da8 (1214 to 1216 were not published; 1213 lacks it). The
+#: profile keeps the stored values (`LORA_APPLY_MODES`); the launch line spells
+#: them as the installed build does.
+_LORA_RENAMED_AT_BUILD = 1217
+_LORA_NEW_NAMES = {"at_runtime": "forward", "immediately": "merge"}
+
+
+def lora_apply_word(mode: str, version: str | None) -> str:
+    """`mode` as the installed build spells it. A build whose version is not a
+    release tag (a local build, an unknown binary) gets the old names: every
+    build to date takes them."""
+    match = _TAG_RE.match((version or "").strip())
+    if match is not None and int(match.group(1)) >= _LORA_RENAMED_AT_BUILD:
+        return _LORA_NEW_NAMES.get(mode, mode)
+    return mode
+
+
+def _flag_argv(flags: Mapping[str, object], version: str | None = None) -> list[str]:
     argv: list[str] = []
     for key, cli in _FLAG_CLI.items():
         value = flags.get(key)
         if key == "loraApplyMode":
-            argv += [cli, lora_apply_mode(flags)]
+            argv += [cli, lora_apply_word(lora_apply_mode(flags), version)]
             continue
         if value is None or value == "":
             continue
@@ -953,8 +974,8 @@ _FLAG_FIELDS: list[ConfigField] = [
         ],
         requiresRestart=True,
         unsetMeans=(
-            "Not set: Eugene starts the engine with at_runtime (apply per picture), "
-            "so a LoRA costs about its file size of memory."
+            "Not set: Eugene applies LoRAs per picture (at_runtime; newer builds call it "
+            "forward), so a LoRA costs about its file size of memory."
         ),
     ),
     ConfigField(
