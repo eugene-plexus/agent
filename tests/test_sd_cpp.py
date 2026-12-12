@@ -602,3 +602,19 @@ def test_the_apply_mode_is_spelled_as_the_installed_build_names_it(
     assert mode(loraApplyMode="at_runtime") == runtime
     assert mode(loraApplyMode="immediately") == merged
     assert mode(loraApplyMode="auto") == "auto"
+
+
+def test_a_build_installed_under_its_tag_is_known_by_its_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`sd-server --version` prints `version unknown, commit <sha>` for a release build,
+    so a binary a runtime names by path has no version; the folder Eugene installed it
+    in carries the tag."""
+    monkeypatch.setattr(sd_cpp, "engine_root", lambda: tmp_path / "engines")
+    folder = tmp_path / "engines" / "sd_cpp" / "master-1233-571e42f"
+    binary = DiscoveredBinary(path=folder / "sd-server", origin=Origin.configured, version=None)
+    argv = SdCppAdapter().build_argv(_spec(), binary, 8500)
+    assert argv[argv.index("--lora-apply-mode") + 1] == "forward"
+    own = DiscoveredBinary(path=tmp_path / "mine" / "sd-server", origin=Origin.configured)
+    argv = SdCppAdapter().build_argv(_spec(), own, 8500)
+    assert argv[argv.index("--lora-apply-mode") + 1] == "at_runtime"

@@ -432,7 +432,7 @@ class SdCppAdapter(EngineAdapter):
         argv.append("--eager-load")
         for root in self.model_roots(spec):
             argv += ["--model-dir", root]
-        argv += _flag_argv(spec.flags or {}, binary.version)
+        argv += _flag_argv(spec.flags or {}, build_tag_of(binary))
         if spec.extraArgs:
             argv += list(spec.extraArgs)
         return argv
@@ -917,6 +917,17 @@ def lora_apply_mode(flags: Mapping[str, object] | None) -> str:
 #: them as the installed build does.
 _LORA_RENAMED_AT_BUILD = 1217
 _LORA_NEW_NAMES = {"at_runtime": "forward", "immediately": "merge"}
+
+
+def build_tag_of(binary: DiscoveredBinary) -> str | None:
+    """The release tag of the build `binary` is: its recorded version, else the
+    folder it sits in (Eugene installs each build under its tag). `sd-server
+    --version` of a release build prints `version unknown, commit <sha>`, so a
+    binary named by path alone (a runtime's own `binary`) has no tag to read."""
+    for candidate in (binary.version, binary.path.parent.name):
+        if _TAG_RE.match((candidate or "").strip()):
+            return (candidate or "").strip()
+    return None
 
 
 def lora_apply_word(mode: str, version: str | None) -> str:
