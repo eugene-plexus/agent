@@ -112,10 +112,16 @@ def run(
     cli: str, *args: str, timeout: float = _TIMEOUT_SECONDS
 ) -> subprocess.CompletedProcess[str]:
     """One CLI call with this agent's environment minus Eugene's own variables
-    (`DOCKER_HOST` and the like still reach it)."""
+    (`DOCKER_HOST` and the like still reach it).
+
+    On Windows the call gets a hidden console of its own. `docker info` starts
+    CLI plugins, and one (`docker-compose docker-cli-plugin-metadata`) can
+    outlive the CLI; sharing the agent's console, it kept the agent's console
+    host alive for 10 s and more after the agent exited (specs#144)."""
     return subprocess.run(
         [cli, *args],
         capture_output=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         env=child_environment(),
         text=True,
         encoding="utf-8",

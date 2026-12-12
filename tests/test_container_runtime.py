@@ -6,6 +6,7 @@ A fake `docker` on PATH answers; nothing here needs a container runtime.
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -288,3 +289,21 @@ def test_a_failed_stop_removes_the_container_twice(
     monkeypatch.setattr(container_runtime.time, "sleep", lambda _s: None)
     container_runtime.remove_after_failed_stop(str(docker.path), "ep-a-b")
     assert [c for c in docker.calls() if c[:1] == ["rm"]] == [["rm", "-f", "ep-a-b"]] * 2
+
+
+def test_the_cli_runs_in_a_console_of_its_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    """specs#144: `docker info` starts its CLI plugins, and one of them
+    (`docker-compose docker-cli-plugin-metadata`) outlived the CLI on a Windows
+    runner, still attached to the agent's console. Windows keeps a console host
+    until its last client ends, so the agent's own console host outlived the
+    agent by more than 15 s. A hidden console of its own keeps the CLI's whole
+    tree off the agent's console."""
+    seen: dict[str, object] = {}
+
+    def fake_run(argv: list[str], **kwargs: object) -> object:
+        seen.update(kwargs)
+        return None
+
+    monkeypatch.setattr(container_runtime.subprocess, "run", fake_run)
+    container_runtime.run("docker", "info")
+    assert seen["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0)
