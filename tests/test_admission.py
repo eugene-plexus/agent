@@ -730,3 +730,114 @@ async def test_an_admission_reports_the_cache_the_launch_would_keep(tmp_path: Pa
     # A search model keeps none, and neither does an engine without one.
     assert await cache(mode="embedding") is None
     assert await cache(engine="mlx") is None
+
+
+# --- library#28: an image model's LoRA stack ----------------------------------
+
+IMAGE_WEIGHTS = 2 * GIB
+LORA_FILES = (GIB // 2, GIB // 4)
+
+
+def _image_spec(model: str, loras: list[str], **flags: object) -> RuntimeSpec:
+    return RuntimeSpec.model_validate(
+        {
+            "name": "sd",
+            "engine": "sd_cpp",
+            "modelPath": model,
+            "loras": [{"path": path, "weight": 1.0} for path in loras],
+            "flags": flags,
+        }
+    )
+
+
+async def _image_required(model: str, loras: list[str], **flags: object) -> int:
+    result = await check_admission(
+        _image_spec(model, loras, **flags),
+        snapshot=fake_devices(free=24 * GIB, total=32 * GIB),
+        library=None,
+        running=[],
+    )
+    return result.requiredBytes or 0
+
+
+def _stack(tmp_path: Path, model_suffix: str = ".safetensors") -> tuple[str, list[str]]:
+    model = str(tmp_path / f"sd15{model_suffix}")
+    _SIZES[model] = IMAGE_WEIGHTS
+    loras = []
+    for index, size in enumerate(LORA_FILES):
+        path = str(tmp_path / f"lora{index}.safetensors")
+        _SIZES[path] = size
+        loras.append(path)
+    return model, loras
+
+
+@pytest.mark.anyio
+async def test_an_image_stack_counts_its_files_unless_merged(tmp_path: Path) -> None:
+    """Unset is `at_runtime`, which is what Eugene starts sd-server with: the files.
+    Merged adds the model's weights as well; `auto` merges safetensors."""
+    model, loras = _stack(tmp_path)
+    files = sum(LORA_FILES)
+    none = await _image_required(model, [])
+    assert await _image_required(model, loras) == none + files
+    assert await _image_required(model, loras, loraApplyMode="at_runtime") == none + files
+    assert await _image_required(model, loras, loraApplyMode="immediately") == (
+        none + files + IMAGE_WEIGHTS
+    )
+    assert await _image_required(model, loras, loraApplyMode="auto") == (
+        none + files + IMAGE_WEIGHTS
+    )
+
+
+@pytest.mark.anyio
+async def test_an_image_stack_in_a_gguf_model_is_auto_at_runtime(tmp_path: Path) -> None:
+    model, loras = _stack(tmp_path, ".gguf")
+    none = await _image_required(model, [])
+    assert await _image_required(model, loras, loraApplyMode="auto") == none + sum(LORA_FILES)
+
+
+@pytest.mark.anyio
+async def test_the_librarys_image_fit_is_asked_with_the_stack(tmp_path: Path) -> None:
+    """The library scores the model by the image arithmetic, never llama.cpp's, and
+    adds the stack's term itself: admission must not add it a second time."""
+    model, loras = _stack(tmp_path)
+    library = _FakeLibrary(LibraryFit(required_bytes=6 * GIB, verdict="fits", context_length=None))
+    result = await check_admission(
+        _image_spec(model, loras, loraApplyMode="immediately"),
+        snapshot=fake_devices(free=24 * GIB, total=32 * GIB),
+        library=library,
+        running=[],
+    )
+    [call] = library.calls
+    assert call["fit_model"] == "image"
+    assert call["lora_bytes"] == sum(LORA_FILES)
+    assert call["lora_apply_mode"] == "immediately"
+    assert result.requiredBytes == 6 * GIB
+
+    library.calls.clear()
+    await check_admission(
+        _image_spec(model, loras),
+        snapshot=fake_devices(free=24 * GIB, total=32 * GIB),
+        library=library,
+        running=[],
+    )
+    assert library.calls[0]["lora_apply_mode"] == "at_runtime"
+
+
+@pytest.mark.anyio
+async def test_the_reason_names_the_stack_and_how_it_is_counted(tmp_path: Path) -> None:
+    model, loras = _stack(tmp_path)
+    result = await check_admission(
+        _image_spec(model, loras, loraApplyMode="immediately"),
+        snapshot=fake_devices(free=24 * GIB, total=32 * GIB),
+        library=None,
+        running=[],
+    )
+    assert "LoRA" in result.reason and "merged" in result.reason
+    assert "lora0.safetensors" in result.reason
+    plain = await check_admission(
+        _image_spec(model, []),
+        snapshot=fake_devices(free=24 * GIB, total=32 * GIB),
+        library=None,
+        running=[],
+    )
+    assert "LoRA" not in plain.reason

@@ -380,3 +380,37 @@ async def test_the_library_client_asks_by_the_engines_fit_model() -> None:
     asked.clear()
     await client.fit("/models/hf", context_length=None, vram_bytes=20 * GIB, ram_bytes=None)
     assert "fitModel" not in asked and "vramTotalBytes" not in asked
+
+
+async def test_the_library_client_sends_an_image_stack_s_size_and_mode() -> None:
+    """library#28: the stack's files and how the engine applies them ride to the library."""
+    import httpx
+
+    from eugene_plexus_agent.admission import LibraryFitClient
+
+    asked: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"models": [{"id": "m1"}]})
+        asked.update(request.url.params)
+        return httpx.Response(200, json={"fit": {"verdict": "fits", "requiredBytes": GIB}})
+
+    client = LibraryFitClient("http://library", None, transport=httpx.MockTransport(handler))
+    await client.fit(
+        "/models/sd",
+        context_length=None,
+        vram_bytes=20 * GIB,
+        ram_bytes=None,
+        fit_model="image",
+        lora_bytes=134_621_556,
+        lora_apply_mode="immediately",
+    )
+    assert asked["fitModel"] == "image"
+    assert asked["loraBytes"] == "134621556"
+    assert asked["loraApplyMode"] == "immediately"
+    asked.clear()
+    await client.fit(
+        "/models/sd", context_length=None, vram_bytes=20 * GIB, ram_bytes=None, fit_model="image"
+    )
+    assert "loraBytes" not in asked and "loraApplyMode" not in asked

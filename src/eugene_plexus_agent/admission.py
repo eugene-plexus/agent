@@ -206,6 +206,8 @@ class FitSource(Protocol):
         fit_model: str | None = None,
         gpu_memory_utilization: float | None = None,
         vram_total_bytes: int | None = None,
+        lora_bytes: int | None = None,
+        lora_apply_mode: str | None = None,
     ) -> LibraryFit | None: ...
 
 
@@ -324,6 +326,8 @@ class LibraryFitClient:
         fit_model: str | None = None,
         gpu_memory_utilization: float | None = None,
         vram_total_bytes: int | None = None,
+        lora_bytes: int | None = None,
+        lora_apply_mode: str | None = None,
     ) -> LibraryFit | None:
         try:
             client = self._client()
@@ -364,6 +368,11 @@ class LibraryFitClient:
                 params["gpuMemoryUtilization"] = gpu_memory_utilization
             if vram_total_bytes is not None:
                 params["vramTotalBytes"] = vram_total_bytes
+            # An image model's LoRA stack (library#28): the library adds its term.
+            if lora_bytes:
+                params["loraBytes"] = lora_bytes
+                if lora_apply_mode is not None:
+                    params["loraApplyMode"] = lora_apply_mode
             response = await client.get(
                 f"{self._base}/v1/models/{quote(str(model['id']), safe='')}/fit",
                 params=params,
@@ -1048,6 +1057,62 @@ def adapter_words(sizes: Sequence[tuple[str, int | None]], *, shares: bool) -> s
     return f" Adapters add {_gib(total)}: {named}; {where}, and their file size is counted above."
 
 
+def image_lora_files(
+    spec: RuntimeSpec,
+    mappings: Sequence[PathRule],
+    sizer: Callable[[str], int | None],
+    copy_settings: model_copies.CopySettings | None = None,
+) -> list[tuple[str, int | None]]:
+    """The LoRA files of an image profile's stack, each with its size where this node
+    opens it (library#28); None for one that could not be sized."""
+    sizes: list[tuple[str, int | None]] = []
+    for entry in spec.loras or []:
+        if not entry.path:
+            continue
+        local = resolve_model_path(entry.path, mappings).local_path
+        if copy_settings is not None:
+            local = model_copies.resolve_local_path(entry.path, mappings, copy_settings).path
+        sizes.append((os.path.basename(entry.path), sizer(local)))
+    return sizes
+
+
+def image_lora_bytes(
+    *, weights_bytes: int, lora_bytes: int, mode: str, gguf: bool
+) -> tuple[int, bool]:
+    """What a LoRA stack adds to an image launch, and whether it is merged
+    (library#28). The library's image fit makes the same sum (`fit.image_lora_term`):
+    at runtime the files; merged the files and the model's weights once, because
+    each other stack or weight a request uses makes another copy that the card
+    limit evicts (slower, not a failure). `auto` merges unquantized weights and
+    applies a GGUF model's LoRA at runtime."""
+    if lora_bytes <= 0:
+        return 0, False
+    if mode == "auto":
+        mode = "at_runtime" if gguf else "immediately"
+    if mode == "immediately":
+        return lora_bytes + weights_bytes, True
+    return lora_bytes, False
+
+
+def image_lora_words(sizes: Sequence[tuple[str, int | None]], mode: str, *, gguf: bool) -> str:
+    """The stack in the reason: which files, how much, and how it is counted."""
+    if not sizes:
+        return ""
+    named = ", ".join(
+        f"{name} ({_gib(size)})" if size is not None else f"{name} (size unknown)"
+        for name, size in sizes
+    )
+    total = sum(size or 0 for _, size in sizes)
+    merged = mode == "immediately" or (mode == "auto" and not gguf)
+    how = (
+        "merged into the weights, so the model's size is counted again once; each other "
+        "stack or weight a request uses makes another copy, which is slower, not a failure"
+        if merged
+        else "applied per picture, so only their file size is counted"
+    )
+    return f" LoRAs add {_gib(total)} of files: {named}; {how}."
+
+
 def file_size_requirement(size_bytes: int, context_length: int) -> int:
     """What a launch needs, when the file's size is all we know.
 
@@ -1535,6 +1600,25 @@ async def check_admission(
         if size is None:
             warnings.append(f"adapter {name} could not be sized on disk")
     adapter_text = adapter_words(adapters, shares=shares)
+    # An image profile's LoRA stack (library#28): the library's image fit counts it, from
+    # what is sent here; without the library the same sum is made below.
+    image = declared.kind is FitModelKind.image
+    image_loras: list[tuple[str, int | None]] = []
+    image_lora_total = 0
+    lora_mode = ""
+    gguf = spec.modelPath.lower().endswith(".gguf")
+    if image:
+        from .engines.sd_cpp import lora_apply_mode
+
+        lora_mode = lora_apply_mode(spec.flags)
+        image_loras = await asyncio.to_thread(
+            image_lora_files, spec, mappings, sizer, copy_settings
+        )
+        image_lora_total = sum(size or 0 for _, size in image_loras)
+        for name, size in image_loras:
+            if size is None:
+                warnings.append(f"LoRA {name} could not be sized on disk")
+        adapter_text += image_lora_words(image_loras, lora_mode, gguf=gguf)
     # A card-sharing engine compares the need with its share of the card, not with what is
     # free, so the adapters are added to the need below instead.
     fit_budget = (
@@ -1556,9 +1640,11 @@ async def check_admission(
             ram_bytes=ram_available if spillover_device else None,
             unified_memory=unified,
             gpu_count=cards,
-            fit_model=declared.kind.value if shares else None,
+            fit_model=declared.kind.value if shares or image else None,
             gpu_memory_utilization=utilization,
             vram_total_bytes=total if shares else None,
+            lora_bytes=image_lora_total or None,
+            lora_apply_mode=lora_mode or None,
         )
         if answer is not None:
             required = answer.required_bytes + drafting + adapters_total
@@ -1593,6 +1679,14 @@ async def check_admission(
             # One allowance per card: each holds its own compute buffers.
             required = file_size_requirement(size, context_length) + OVERHEAD_BYTES * (cards - 1)
             required += drafting + adapters_total
+            if image:
+                extra, _merged = image_lora_bytes(
+                    weights_bytes=size,
+                    lora_bytes=image_lora_total,
+                    mode=lora_mode,
+                    gguf=gguf,
+                )
+                required += extra
             fit = local_verdict(required, free=budget, total=total, ram_available=ram_available)
         else:
             warnings.append(f"{spec.modelPath} could not be sized on disk")

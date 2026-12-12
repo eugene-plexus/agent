@@ -513,3 +513,53 @@ def test_the_companion_learns_how_this_node_opens_each_library_folder(
     monkeypatch.setattr(companions, "_library_folders", lambda: [])
     empty = companions.companion_overrides(spec)
     assert empty.get("imageLibraryFolders") is None
+
+
+# library#28: how sd-server applies a LoRA decides what the stack costs in card memory.
+
+
+def _argv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **fields: Any) -> list[str]:
+    monkeypatch.setattr(sd_cpp, "engine_root", lambda: tmp_path / "engines")
+    return SdCppAdapter().build_argv(_spec(**fields), _binary(tmp_path), 8500)
+
+
+def test_an_unset_lora_apply_mode_starts_sd_server_at_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    argv = _argv(tmp_path, monkeypatch)
+    assert argv.count("--lora-apply-mode") == 1
+    assert argv[argv.index("--lora-apply-mode") + 1] == "at_runtime"
+    # An empty value is unset too.
+    argv = _argv(tmp_path, monkeypatch, flags={"loraApplyMode": ""})
+    assert argv[argv.index("--lora-apply-mode") + 1] == "at_runtime"
+
+
+@pytest.mark.parametrize("mode", ["immediately", "auto", "at_runtime"])
+def test_a_profile_sets_the_lora_apply_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    argv = _argv(tmp_path, monkeypatch, flags={"loraApplyMode": mode})
+    assert argv.count("--lora-apply-mode") == 1
+    assert argv[argv.index("--lora-apply-mode") + 1] == mode
+
+
+def test_an_experts_own_extra_arg_still_wins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    argv = _argv(tmp_path, monkeypatch, extraArgs=["--lora-apply-mode", "immediately"])
+    assert argv[-2:] == ["--lora-apply-mode", "immediately"]
+
+
+def test_the_lora_apply_mode_field_says_what_is_in_effect() -> None:
+    [field] = [f for f in SdCppAdapter().flag_schema().fields if f.key == "loraApplyMode"]
+    assert field.valueType.value == "enum"
+    assert field.enumValues == ["at_runtime", "immediately", "auto"]
+    assert len(field.enumLabels or []) == 3
+    assert "at_runtime" in (field.unsetMeans or "")
+    assert field.requiresRestart is True
+    assert "--lora-apply-mode" in (field.description or "")
+
+
+def test_a_part_may_not_become_the_lora_apply_flag() -> None:
+    problem = SdCppAdapter().declaration_problem(_spec(slots={"lora_apply_mode": "/lib/x.gguf"}))
+    assert problem is not None and "--lora-apply-mode" in problem

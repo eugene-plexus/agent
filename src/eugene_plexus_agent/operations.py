@@ -312,6 +312,8 @@ _OPERATIONS_BY_ENGINE: dict[str, tuple[str, ...]] = {
         "steps",
         "cfgScale",
         "samplingMethod",
+        # One of three words from sd.cpp's own list (library#28).
+        "loraApplyMode",
     ),
 }
 OPERATIONS_FLAGS: frozenset[tuple[str, str]] = frozenset(

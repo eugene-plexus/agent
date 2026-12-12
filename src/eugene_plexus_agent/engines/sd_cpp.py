@@ -864,6 +864,7 @@ _FLAG_CLI: dict[str, str] = {
     "steps": "--steps",
     "cfgScale": "--cfg-scale",
     "samplingMethod": "--sampling-method",
+    "loraApplyMode": "--lora-apply-mode",
 }
 _SWITCHES = frozenset({"offloadToCpu", "vaeTiling"})
 
@@ -890,10 +891,30 @@ _RESERVED_FLAGS = frozenset(
 )
 
 
+#: How sd-server applies a LoRA when the profile sets none (library#28). The
+#: engine's own default merges the LoRA into a copy of every weight it
+#: touches, and keeps the copy until it stops: up to the model's size again
+#: for each stack and weight a request uses. Applying it per picture costs
+#: about the LoRA files' size and does not grow, at 0.2 to 0.5 s a picture
+#: (measured on an RTX 5090, specs `docs/design/rows/row-67.md`). Admission
+#: counts the same mode (`admission.image_lora_bytes`).
+LORA_APPLY_DEFAULT = "at_runtime"
+LORA_APPLY_MODES = ("at_runtime", "immediately", "auto")
+
+
+def lora_apply_mode(flags: Mapping[str, object] | None) -> str:
+    """The mode in effect: the profile's, else `LORA_APPLY_DEFAULT`."""
+    value = (flags or {}).get("loraApplyMode")
+    return str(value) if value not in (None, "") else LORA_APPLY_DEFAULT
+
+
 def _flag_argv(flags: Mapping[str, object]) -> list[str]:
     argv: list[str] = []
     for key, cli in _FLAG_CLI.items():
         value = flags.get(key)
+        if key == "loraApplyMode":
+            argv += [cli, lora_apply_mode(flags)]
+            continue
         if value is None or value == "":
             continue
         if key in _SWITCHES:
@@ -911,6 +932,31 @@ def _flag_argv(flags: Mapping[str, object]) -> list[str]:
 
 
 _FLAG_FIELDS: list[ConfigField] = [
+    ConfigField(
+        key="loraApplyMode",
+        label="How LoRAs are applied",
+        description=(
+            "How stable-diffusion.cpp applies a LoRA (`--lora-apply-mode`). Applied per "
+            "picture, a LoRA costs about its file size of memory and each picture with a "
+            "LoRA takes 0.2 to 0.5 s longer. Merged, the LoRA is added into a copy of the "
+            "model's weights that stays in memory until the engine stops: up to the "
+            "model's size again for each stack and each weight a request uses. When "
+            "memory runs out, it moves copies out, which is slower, not a failure."
+        ),
+        category="memory",
+        valueType=ConfigValueType.enum,
+        enumValues=list(LORA_APPLY_MODES),
+        enumLabels=[
+            "Apply per picture (less memory)",
+            "Merge into the weights (faster, uses up to the model's size again per stack)",
+            "Let stable-diffusion.cpp choose (merges, except for quantized models)",
+        ],
+        requiresRestart=True,
+        unsetMeans=(
+            "Not set: Eugene starts the engine with at_runtime (apply per picture), "
+            "so a LoRA costs about its file size of memory."
+        ),
+    ),
     ConfigField(
         key="maxVramGiB",
         label="Card memory limit (GiB)",
