@@ -936,11 +936,11 @@ _FLAG_FIELDS: list[ConfigField] = [
         key="loraApplyMode",
         label="How LoRAs are applied",
         description=(
-            "How stable-diffusion.cpp applies a LoRA (`--lora-apply-mode`). Applied per "
-            "picture, a LoRA costs about its file size of memory and each picture with a "
-            "LoRA takes 0.2 to 0.5 s longer. Merged, the LoRA is added into a copy of the "
-            "model's weights that stays in memory until the engine stops: up to the "
-            "model's size again for each stack and each weight a request uses. When "
+            "How stable-diffusion.cpp applies a LoRA (`--lora-apply-mode`).\n\n"
+            "Applied per picture, a LoRA costs about its file size of memory, and each "
+            "picture with a LoRA takes 0.2 to 0.5 s longer. Merged, the LoRA is added into "
+            "a copy of the model's weights that stays in memory until the engine stops: up "
+            "to the model's size again for each stack and each weight a request uses. When "
             "memory runs out, it moves copies out, which is slower, not a failure."
         ),
         category="memory",
