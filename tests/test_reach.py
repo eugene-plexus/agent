@@ -387,16 +387,27 @@ def test_a_launch_daemon_of_another_install_is_not_ours(mac_home, monkeypatch) -
 
 
 def test_daemon_restart_signals_only_itself(mac_home) -> None:
-    """The daemon's restart ends this process and no other.
+    """The daemon's restart names this process, and no other, to its helper.
 
-    One pid, this one, and never a process group (`kill -TERM -<pgid>`)
-    or every process the account owns (`kill -1`): the account also runs
-    the gateway, the library and the engines, which this agent stops
-    itself on the way down. `KeepAlive` starts it again.
+    One pid, this one, and never a process group by number (`kill -TERM
+    -<pgid>`) or every process the account owns (`kill -1`): the account also
+    runs processes that are not this agent's. The helper ends this process;
+    `KeepAlive` starts it again; and one that is still there after
+    `HUNG_STOP_SECONDS` is killed with what runs below it
+    (`tests/test_restart_bound.py` runs the helper).
     """
     _launchd_plist(reach.LAUNCH_DAEMON_PLIST, _this_installs_program())
     argv = reach.restart_argv(reach._launchd_restart())
-    assert argv == ["/bin/sh", "-c", f"sleep 1; kill -TERM {os.getpid()}"]
+    assert argv == [
+        "/bin/sh",
+        "-c",
+        reach._DAEMON_RESTART_SCRIPT,
+        "eugene-plexus-restart",
+        str(os.getpid()),
+        str(reach.HUNG_STOP_SECONDS),
+    ]
+    assert "kill -TERM -" not in reach._DAEMON_RESTART_SCRIPT
+    assert "kill -KILL -" not in reach._DAEMON_RESTART_SCRIPT
 
 
 def test_a_launch_agent_says_it_starts_at_sign_in(mac_home) -> None:

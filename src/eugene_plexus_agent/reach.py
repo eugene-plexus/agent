@@ -604,6 +604,62 @@ LAUNCH_DAEMON_PLIST = Path("/Library/LaunchDaemons") / f"{LAUNCHD_LABEL}.plist"
 #: the daemon's restart from the LaunchAgent's: the two share a mechanism.
 DAEMON_RESTART_COMMAND = f"sudo launchctl kickstart -k system/{LAUNCHD_LABEL}"
 
+#: How long the daemon's restart helper waits for the agent to stop after the
+#: stop request, in seconds, before it kills the agent (agent#63). The agent's
+#: own stop takes a gateway's answers 20 s at most (`AGENT_STOP_DRAIN_SECONDS`)
+#: and then gives each engine five seconds, so a stop that is working ends in
+#: about 25 s. A launchd stop of the same job waits 20 s (`ExitTimeOut`).
+HUNG_STOP_SECONDS = 30
+
+#: The helper the daemon's restart runs: `sh -c <this> <name> <pid> <seconds>`.
+#:
+#: **Why it ends with a kill.** `KeepAlive` starts the agent again only after
+#: it has exited. launchd force-kills a job after its exit timeout only when
+#: launchd itself asked it to stop; here the agent is asked by its own helper,
+#: so an agent that hung while stopping stayed alive, with no listener and
+#: nothing to restart it (CI run 48850855634, 181 s, the agent's port closed).
+#:
+#: What it signals, and nothing else: the one process it was given, and only
+#: while that pid still has the start time it had at the request (a pid can
+#: be reused). After the grace it kills that process and the processes below
+#: it -- the agent's own children and engines, which a working stop would
+#: have ended first, and which would otherwise keep their ports from the next
+#: agent. Never a process group by number, and never the helper itself: it is
+#: a child of the agent, so it skips its own pid in the walk.
+#:
+#: Written for the `sh`, `ps` and `pgrep` that macOS and Linux share.
+_DAEMON_RESTART_SCRIPT = """\
+pid=$1
+grace=$2
+born=$(ps -o lstart= -p "$pid" 2>/dev/null)
+alive() {
+  now=$(ps -o lstart= -p "$pid" 2>/dev/null)
+  [ "$now" = "$born" ] || return 1
+  case $(ps -o stat= -p "$pid" 2>/dev/null) in *Z*) return 1 ;; esac
+  return 0
+}
+tree() {
+  echo "$1"
+  for child in $(pgrep -P "$1" 2>/dev/null); do
+    [ "$child" = "$$" ] || tree "$child"
+  done
+}
+sleep 1
+kill -TERM "$pid" 2>/dev/null || exit 0
+[ -n "$born" ] || exit 0
+waited=0
+while [ "$waited" -lt "$grace" ]; do
+  alive || exit 0
+  sleep 1
+  waited=$((waited + 1))
+done
+alive || exit 0
+said="agent $pid did not stop in $grace s after the stop request; killing it and its children"
+logger -t eugene-plexus-restart "$said" 2>/dev/null
+kill -KILL $(tree "$pid") 2>/dev/null
+exit 0
+"""
+
 
 def _inside(path: str, prefix: str) -> bool:
     """Is `path` strictly under `prefix`, as spelled or once links are resolved?"""
@@ -677,10 +733,14 @@ def _launchd_restart() -> AgentRestart:
 
 #: How long each retry waits before trying the start again, as `ping -n`
 #: counts — `ping -n N` takes about N-1 seconds. Cumulative: ~2s, ~7s,
-#: ~17s, ~37s. `SvcStop` allows the uvicorn thread up to 90 s
-#: (`winservice.py`), and supervised children escalate concurrently at
-#: 5 s each, so a real stop lands in the first one or two.
-_RESTART_PACES = (3, 6, 11, 21)
+#: ~17s, ~37s, then every 20 s up to ~117 s. `SvcStop` allows the uvicorn
+#: thread up to 90 s (`winservice.py`), and supervised children escalate
+#: concurrently at 5 s each, so a real stop lands in the first one or two.
+#: **The tail is for a stop that is not real**: a stop that hangs ends at 90 s
+#: and the service reads stopped from then, so a helper that gave up at 37 s
+#: left the machine without an agent (agent#63). The start is the probe, so
+#: the late retries cost nothing when an early one took.
+_RESTART_PACES = (3, 6, 11, 21, 21, 21, 21, 21)
 
 
 def _retry_until_started(stop: str, start: str) -> str:
@@ -770,10 +830,19 @@ def restart_argv(restart: AgentRestart) -> list[str] | None:
     if restart.mechanism is Mechanism.launchd:
         if restart.command == DAEMON_RESTART_COMMAND:
             # Eugene's own account cannot ask launchd to restart a system
-            # job. It ends this one process -- never its group, never the
-            # account's others -- and `KeepAlive` starts it again. The
-            # second's wait lets the response go out first.
-            return ["/bin/sh", "-c", f"sleep 1; kill -TERM {os.getpid()}"]
+            # job. It ends this one process -- never a group by number,
+            # never the account's others -- and `KeepAlive` starts it again.
+            # The second's wait lets the response go out first. An agent
+            # that is still there `HUNG_STOP_SECONDS` after the request is
+            # killed, with what runs below it, or `KeepAlive` never fires.
+            return [
+                "/bin/sh",
+                "-c",
+                _DAEMON_RESTART_SCRIPT,
+                "eugene-plexus-restart",
+                str(os.getpid()),
+                str(HUNG_STOP_SECONDS),
+            ]
         return ["launchctl", "kickstart", "-k", f"gui/{_uid()}/{LAUNCHD_LABEL}"]
     return None
 

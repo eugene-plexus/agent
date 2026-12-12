@@ -21,7 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -796,19 +796,26 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         exec_approvals.configure(None)
+        # **Every step below is bounded, named when it overruns, and isolated
+        # from the ones after it (agent#63).** uvicorn closes its listener,
+        # then waits for this shutdown with no limit of its own, so one step
+        # that never returned left an agent with no listener, a health loop
+        # still polling and a gateway still running. A step that raised ended
+        # the run, and the children's stop never happened.
+        step = _shutdown_step
         if tray_channel is not None:
-            await asyncio.to_thread(tray_channel.stop)
+            await step("the tray channel", asyncio.to_thread(tray_channel.stop))
         all_updates = getattr(app.state, "update_all", None)
         if all_updates is not None:
-            await all_updates.close()
+            await step("the update-all run", all_updates.close())
         # Row 13: an engine update keeps its saved state for the resume; the
         # drains it and others held end with the engines.
         rollouts = getattr(app.state, "engine_rollouts", None)
         if rollouts is not None:
-            await rollouts.close()
+            await step("the engine updates", rollouts.close())
         drains = getattr(app.state, "runtime_drains", None)
         if drains is not None:
-            await drains.aclose()
+            await step("the engine drains", drains.aclose())
         for task in (
             approval_task,
             sign_in_task,
@@ -816,85 +823,64 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             history_task,
             ollama_task,
             refetch_task,
+            entry_task,
+            helper_task,
+            run_task,
+            bundle_task,
+            update_task,
         ):
-            if task is not None:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-        if entry_task is not None:
-            entry_task.cancel()
-            await asyncio.gather(entry_task, return_exceptions=True)
-        if helper_task is not None:
-            helper_task.cancel()
-            await asyncio.gather(helper_task, return_exceptions=True)
-        if run_task is not None:
-            run_task.cancel()
-            await asyncio.gather(run_task, return_exceptions=True)
-        bundle_task.cancel()
-        await asyncio.gather(bundle_task, return_exceptions=True)
-        if update_task is not None:
-            update_task.cancel()
-            await asyncio.gather(update_task, return_exceptions=True)
+            await _stop_task(task)
         # Apps first: they are clients of everything below, and a spoke
         # outliving the hub it talks to only produces errors in its log.
-        if apps_task is not None and not apps_task.done():
-            apps_task.cancel()
-            await asyncio.gather(apps_task, return_exceptions=True)
+        await _stop_task(apps_task)
         if app_manager is not None:
-            await app_manager.aclose()
+            await step("the apps", app_manager.aclose())
         serving_measurements = getattr(app.state, "serving_measurements", None)
         if serving_measurements is not None:
-            await serving_measurements.close()
-        await registry.close()
+            await step("the serving measurements", serving_measurements.close())
+        await step("the registry", registry.close())
         benchmarks = getattr(app.state, "benchmarks", None)
         if benchmarks is not None:
-            await benchmarks.close()
+            await step("the benchmarks", benchmarks.close())
         profile_builds = getattr(app.state, "profile_builds", None)
         if profile_builds is not None:
-            await profile_builds.close()
-        if announce_task is not None and not announce_task.done():
-            announce_task.cancel()
-            await asyncio.gather(announce_task, return_exceptions=True)
-        moving = getattr(app.state, "root_moved_task", None)
-        if moving is not None and not moving.done():
-            moving.cancel()
-            await asyncio.gather(moving, return_exceptions=True)
-        if key_change_task is not None:
-            key_change_task.cancel()
-            await asyncio.gather(key_change_task, return_exceptions=True)
-        permissions_task = app.state.install_permissions_task
-        if not permissions_task.done():
-            permissions_task.cancel()
-            await asyncio.gather(permissions_task, return_exceptions=True)
+            await step("the profile builds", profile_builds.close())
+        await _stop_task(announce_task)
+        await _stop_task(getattr(app.state, "root_moved_task", None))
+        await _stop_task(key_change_task)
+        await _stop_task(app.state.install_permissions_task)
         # The browser's upstream connections. Closed first because it is
         # the only thing here holding sockets to processes the next two
         # steps are about to stop.
         proxy_client = getattr(app.state, "ui_proxy_client", None)
         if proxy_client is not None:
-            await proxy_client.aclose()
+            await step("the browser's connections", proxy_client.aclose())
         # An in-flight engine download is the cheapest thing here to
         # abandon and the only one holding a half-written directory, so
         # it goes first.
-        await close_installers()
+        await step("engine downloads", close_installers())
         # Row 13: a gateway finishes the answers in flight first (at most
         # 20 s, as long as a service manager waits), while the engines it
         # routes to still run.
         if owns_supervisor:
-            await supervisor.drain_gateways()
+            await step(
+                "the gateway drain",
+                supervisor.drain_gateways(),
+                SHUTDOWN_DRAIN_SECONDS,
+            )
         # Engines next: they are the ones holding GPU memory, and a
         # driver briefly outliving its engine is harmless while the
         # reverse leaves requests hitting a dead port.
         if owns_runtimes:
-            await runtime_supervisor.stop_all()
+            await step("the engines", runtime_supervisor.stop_all(), SHUTDOWN_CHILDREN_SECONDS)
         if owns_supervisor:
-            await supervisor.stop_all()
+            await step("the components", supervisor.stop_all(), SHUTDOWN_CHILDREN_SECONDS)
         if door is not None:
-            await door.stop()
-        if tls_task is not None:
-            tls_task.cancel()
-            await asyncio.gather(tls_task, return_exceptions=True)
+            await step("the machine port", door.stop())
+        await _stop_task(tls_task)
         client_doors_ = getattr(app.state, "client_doors", None)
         if client_doors_ is not None:
-            await client_doors_.close_all()
+            await step("the client doors", client_doors_.close_all())
             if client_doors_.counts is not None:
                 client_doors_.counts.save()
         # Last: the process-wide clients (`_http.shared_internal_client`)
@@ -902,7 +888,69 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         # makes. Last because everything above may still be probing on
         # the way down, and closing a pool under an in-flight probe
         # turns an orderly shutdown into a traceback.
-        await aclose_shared()
+        await step("the shared connections", aclose_shared())
+
+
+#: How long one housekeeping step of the agent's stop may take (agent#63). The
+#: steps are closes and cancels; a healthy one ends in well under a second.
+SHUTDOWN_STEP_SECONDS = 10.0
+#: The gateway's drain: it keeps its own bound (`AGENT_STOP_DRAIN_SECONDS`, 20 s
+#: as long as a service manager waits) and this is the margin over it.
+SHUTDOWN_DRAIN_SECONDS = 30.0
+#: The steps that stop children. Each child has its own escalation (a stop
+#: request, five seconds, a kill, then its descendants' thirty), so this is
+#: the outer limit on all of them together, not a replacement for those.
+SHUTDOWN_CHILDREN_SECONDS = 75.0
+
+
+async def _shutdown_step(name: str, work: Awaitable[Any], seconds: float | None = None) -> None:
+    """Run one step of the agent's stop: never past `seconds`, never raising.
+
+    **Why it does not use `asyncio.timeout` or `wait_for`.** Both cancel the
+    step on the deadline and then wait for it to finish cancelling, so a step
+    that swallows its cancel -- the case this exists for -- would hold the stop
+    exactly as before. This waits for the step only until the deadline,
+    cancels it, and goes on without it.
+
+    An overrun and a failure are logged with the step's name: the next stuck
+    stop says where it stuck, which the CI run that found it could not.
+    """
+    limit = SHUTDOWN_STEP_SECONDS if seconds is None else seconds
+    task = asyncio.ensure_future(work)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=limit)
+    except asyncio.CancelledError:
+        task.cancel()
+        raise
+    if not done:
+        task.cancel()
+        # The step may still raise after it is given up on; nobody awaits it.
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        log.error(
+            "stopping: %s did not finish within %.1f s; going on without it",
+            name,
+            limit,
+        )
+        return
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is not None:
+        log.error("stopping: %s failed: %r; going on", name, error, exc_info=error)
+
+
+async def _stop_task(task: asyncio.Task[Any] | None) -> None:
+    """Cancel a background task of the agent and wait for it, within the bound."""
+    if task is None:
+        return
+    if task.done():
+        if not task.cancelled():
+            task.exception()  # a task that failed earlier: read it, so it is not "never retrieved"
+        return
+    task.cancel()
+    await _shutdown_step(
+        f"the {task.get_name()} task", asyncio.gather(task, return_exceptions=True)
+    )
 
 
 TRUST_PULL_INTERVAL_SECONDS = 60.0
